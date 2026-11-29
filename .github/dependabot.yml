@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # 自动升级 workflow 里的 action（如 Node 运行时弃用后的大版本），每月合并成一个 PR
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
