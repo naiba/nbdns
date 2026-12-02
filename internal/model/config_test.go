@@ -145,3 +145,23 @@ func TestConfigCacheMaxTTL(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigAutoUpdateDefaultsToEnabled(t *testing.T) {
+	for body, want := range map[string]bool{
+		`{"upstreams":[{"address":"udp://127.0.0.1:53"}]}`:                     true,
+		`{"auto_update":true,"upstreams":[{"address":"udp://127.0.0.1:53"}]}`:  true,
+		`{"auto_update":false,"upstreams":[{"address":"udp://127.0.0.1:53"}]}`: false,
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var config Config
+		if err := config.ReadInConfig(path, logger.New(false)); err != nil {
+			t.Fatal(err)
+		}
+		if got := config.AutoUpdateEnabled(); got != want {
+			t.Errorf("%s: AutoUpdateEnabled = %v, want %v", body, got, want)
+		}
+	}
+}

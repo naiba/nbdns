@@ -10,17 +10,18 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/blang/semver"
 	"github.com/miekg/dns"
-	"github.com/rhysd/go-github-selfupdate/selfupdate"
 
 	"github.com/naiba/nbdns/internal/filter"
 	"github.com/naiba/nbdns/internal/handler"
 	"github.com/naiba/nbdns/internal/model"
 	"github.com/naiba/nbdns/internal/stats"
+	"github.com/naiba/nbdns/internal/updater"
 	"github.com/naiba/nbdns/internal/web"
 	"github.com/naiba/nbdns/pkg/doh"
 	"github.com/naiba/nbdns/pkg/logger"
@@ -149,8 +150,12 @@ func main() {
 
 	log.Println("版本:", version)
 
-	// 创建更新检查通道
+	// 更新通道：定时器和面板的“安装更新”都向它发信号
 	checkUpdateCh := make(chan struct{}, 1)
+	releases, err := updater.New("naiba/nbdns", "")
+	if err != nil {
+		log.Fatalf("初始化更新器失败: %v", err)
+	}
 
 	// 启动 Web 服务（监控面板 + DoH + pprof）。面板与 pprof 经 web.Protect 防护，
 	// DoH 由客户端直接访问且有自己的认证，不受面板 Host 白名单限制。
@@ -165,6 +170,16 @@ func main() {
 	webHandler.SetECSBlackholeStatus(config.ECSBlackholeFallbackStatus)
 	webHandler.SetMatchListStatus(upstreamLists.Snapshot)
 	webHandler.SetDiagnoser(upstreamHandler.Diagnose)
+	webHandler.SetUpdateStatus(updateProgress.status)
+	if version != "" { // 开发构建没有可比较的版本
+		webHandler.SetLatestVersion(func() (string, bool, error) {
+			latest, found, err := releases.Latest()
+			if err != nil || !found {
+				return "", false, err
+			}
+			return latest.String(), latest.GT(semver.MustParse(version)), nil
+		})
+	}
 	if config.ClientNameServer != "" {
 		webHandler.SetClientNameResolver(web.NewClientNameResolver(config.ClientNameServer))
 	}
@@ -229,10 +244,12 @@ func main() {
 	stopCh := make(chan error)
 
 	// 启动后台更新检查
-	go checkUpdate(checkUpdateCh, stopCh, debugLogger)
+	go checkUpdate(releases, checkUpdateCh, stopCh, debugLogger)
 
-	// 定时触发更新检查（生产者1：定时器）
-	if version != "" {
+	// 定时触发更新检查（生产者1：定时器）。"auto_update": false 时只保留面板手动安装。
+	if version == "" || !config.AutoUpdateEnabled() {
+		log.Println("自动更新: 关闭")
+	} else {
 		go func() {
 			// 启动时立即检查一次
 			select {
@@ -271,27 +288,73 @@ func main() {
 	log.Printf("server stopped: %+v", <-stopCh)
 }
 
-// checkUpdate 监听 channel 触发更新检查
-func checkUpdate(checkCh <-chan struct{}, stopCh chan<- error, debugLogger logger.Logger) {
+// updateOutcome is what the dashboard learns about update attempts.
+type updateOutcome struct {
+	mu        sync.Mutex
+	attempts  uint64
+	lastError string
+}
+
+func (o *updateOutcome) finish(err error) {
+	o.mu.Lock()
+	o.attempts++
+	o.lastError = ""
+	if err != nil {
+		o.lastError = err.Error()
+	}
+	o.mu.Unlock()
+}
+
+func (o *updateOutcome) status() (uint64, string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.attempts, o.lastError
+}
+
+var updateProgress updateOutcome
+
+// checkUpdate installs a newer release each time checkCh fires, then stops the
+// server so the service manager restarts it with the new binary.
+func checkUpdate(releases *updater.Updater, checkCh <-chan struct{}, stopCh chan<- error, debugLogger logger.Logger) {
+	ver := version
+	if ver == "" {
+		ver = "0.0.0"
+	}
+	current := semver.MustParse(ver)
+	lastError := ""
 	for range checkCh {
-		// 如果 version 为空，使用默认值
-		ver := version
-		if ver == "" {
-			ver = "0.0.0"
+		path, err := os.Executable()
+		if err == nil {
+			path, err = filepath.EvalSymlinks(path)
 		}
-		v := semver.MustParse(ver)
-		latest, err := selfupdate.UpdateSelf(v, "naiba/nbdns")
+		var installed semver.Version
+		var updated bool
+		if err == nil {
+			installed, updated, err = releases.Apply(current, path)
+		}
+		if err != nil || !updated {
+			// A successful install is reported by the restart with a new version;
+			// counting it here would let the dashboard read "nothing installed"
+			// during shutdown.
+			updateProgress.finish(err)
+		}
 		if err != nil {
-			debugLogger.Printf("Error checking for updates: %v", err)
+			// Not debug-only: a release failing verification must be visible. Logged
+			// once per distinct error so an offline router does not fill the log.
+			if message := err.Error(); message != lastError {
+				lastError = message
+				log.Printf("更新失败: %v", err)
+			}
 			continue
 		}
-		if latest.Version.Equals(v) {
-			debugLogger.Printf("No update available, current version: %s", v)
-		} else {
-			log.Printf("Updated to version: %s", latest.Version)
-			stopCh <- errors.New("Server upgraded to " + latest.Version.String())
-			return
+		lastError = ""
+		if !updated {
+			debugLogger.Printf("No update available, current version: %s", current)
+			continue
 		}
+		log.Printf("Updated to version: %s", installed)
+		stopCh <- errors.New("Server upgraded to " + installed.String())
+		return
 	}
 }
 

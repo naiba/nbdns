@@ -34,7 +34,9 @@ universal_binaries:
   - name_template: "nbdns"
     replace: false
 checksum:
-  name_template: "checksums.txt"
+  # One <archive>.sha256 per archive: self-update verifies the downloaded
+  # archive against it (internal/updater) and refuses releases without it.
+  split: true
 snapshot:
   version_template: "{{ .Version }}-SNAPSHOT-{{ .ShortCommit }}"
 archives:

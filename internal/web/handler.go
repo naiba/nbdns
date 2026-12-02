@@ -31,7 +31,24 @@ type Handler struct {
 	matchLists    func() []filter.SourceStatus
 	diagnose      Diagnoser
 	clientNames   *ClientNameResolver
+	latestVersion LatestVersion
+	updateStatus  UpdateStatus
 }
+
+// LatestVersion reports the newest release and whether it is newer than the
+// running version.
+type LatestVersion func() (latest string, newer bool, err error)
+
+// SetLatestVersion enables /api/check-update to compare versions.
+func (h *Handler) SetLatestVersion(latest LatestVersion) { h.latestVersion = latest }
+
+// UpdateStatus reports how many update attempts finished and the error of the
+// last one (empty when it succeeded or found nothing newer).
+type UpdateStatus func() (attempts uint64, lastError string)
+
+// SetUpdateStatus lets /api/version tell the dashboard that an update it
+// started has failed, instead of leaving it waiting for a restart.
+func (h *Handler) SetUpdateStatus(status UpdateStatus) { h.updateStatus = status }
 
 // Diagnoser explains how a name resolves (handler.Handler.Diagnose).
 type Diagnoser func(ctx context.Context, name string, qtype uint16) (handler.Diagnosis, error)
@@ -75,6 +92,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/stats/reset", h.handleStatsReset)
 	mux.HandleFunc("/api/version", h.handleVersion)
 	mux.HandleFunc("/api/check-update", h.handleCheckUpdate)
+	mux.HandleFunc("/api/update", h.handleUpdate)
 	mux.HandleFunc("/api/diagnose", h.handleDiagnose)
 
 	// 静态文件服务
@@ -124,13 +142,19 @@ func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 获取统计快照
-	snapshot := h.stats.GetSnapshot()
+	// ?rankings=0 is the light snapshot the dashboard polls every few seconds;
+	// ?window=24h|7d and ?client=<address> select the rankings of the full one.
+	query := r.URL.Query()
+	window, ok := stats.ParseRankingWindow(query.Get("window"))
+	if !ok {
+		http.Error(w, "unknown window", http.StatusBadRequest)
+		return
+	}
+	snapshot := h.stats.Snapshot(stats.SnapshotOptions{Window: window, Client: query.Get("client"), Light: query.Get("rankings") == "0"})
 	if h.ecsStatus != nil {
 		snapshot.ECSBlackhole.Status = h.ecsStatus()
 	}
 
-	// 设置响应头
 	// 不设置 Access-Control-Allow-Origin：曾经的 "*" 让局域网内任意网页都能读走
 	// 全部解析记录和客户端地址。面板与 API 同源，不需要 CORS。
 	w.Header().Set("Content-Type", "application/json")
@@ -243,7 +267,9 @@ func (h *Handler) handleStatsReset(w http.ResponseWriter, r *http.Request) {
 
 // VersionResponse 版本信息响应
 type VersionResponse struct {
-	Version string `json:"version"`
+	Version        string `json:"version"`
+	UpdateAttempts uint64 `json:"update_attempts"`
+	UpdateError    string `json:"update_error,omitempty"`
 }
 
 // handleVersion 处理版本查询请求
@@ -261,7 +287,11 @@ func (h *Handler) handleVersion(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 
-	if err := json.NewEncoder(w).Encode(VersionResponse{Version: ver}); err != nil {
+	response := VersionResponse{Version: ver}
+	if h.updateStatus != nil {
+		response.UpdateAttempts, response.UpdateError = h.updateStatus()
+	}
+	if err := json.NewEncoder(w).Encode(response); err != nil {
 		h.logger.Printf("Error encoding version JSON: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -273,42 +303,60 @@ type UpdateCheckResponse struct {
 	HasUpdate      bool   `json:"has_update"`
 	CurrentVersion string `json:"current_version"`
 	LatestVersion  string `json:"latest_version"`
-	Message        string `json:"message"`
+	Message        string `json:"message,omitempty"`
 }
 
-// handleCheckUpdate 处理检查更新请求（生产者2：用户手动触发）
+// handleCheckUpdate 只查询最新版本，不安装。曾经这个接口直接升级并重启，界面却
+// 叫“检查更新”，且总是回答没有新版本。安装由 /api/update 完成。
 func (h *Handler) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
-	// 触发更新是写操作：GET 时任意网页用一个 <img> 就能触发，且绕过跨站写保护。
+	// POST：查询会访问 GitHub，不应被其他页面的 <img> 触发。
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	ver := h.version
-	if ver == "" {
-		ver = "0.0.0"
-	}
-
+	response := UpdateCheckResponse{CurrentVersion: h.version, LatestVersion: h.version}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.Header().Set("Cache-Control", "no-store")
+	if h.latestVersion == nil {
+		response.CurrentVersion, response.LatestVersion = "0.0.0", ""
+		response.Message = "开发构建没有版本号，无法检查更新"
+		_ = json.NewEncoder(w).Encode(response)
+		return
+	}
+	latest, newer, err := h.latestVersion()
+	if err != nil {
+		h.logger.Printf("Update check failed: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		response.Message = "检查失败：" + err.Error()
+		_ = json.NewEncoder(w).Encode(response)
+		return
+	}
+	if latest != "" {
+		response.LatestVersion, response.HasUpdate = latest, newer
+	}
+	_ = json.NewEncoder(w).Encode(response)
+}
 
-	// 触发后台检查更新（非阻塞）
+// UpdateResponse 安装更新的响应
+type UpdateResponse struct {
+	Started bool   `json:"started"`
+	Message string `json:"message"`
+}
+
+// handleUpdate 安装最新版本并重启（生产者2：用户手动触发）
+func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	select {
 	case h.checkUpdateCh <- struct{}{}:
-		h.logger.Printf("Update check triggered by user")
-		json.NewEncoder(w).Encode(UpdateCheckResponse{
-			HasUpdate:      false,
-			CurrentVersion: ver,
-			LatestVersion:  ver,
-			Message:        "已触发更新检查，请查看服务器日志",
-		})
+		h.logger.Printf("Update triggered by user")
+		_ = json.NewEncoder(w).Encode(UpdateResponse{Started: true, Message: "正在下载并校验新版本，完成后服务会自动重启"})
 	default:
-		// 如果通道已满，说明已经在检查中
-		json.NewEncoder(w).Encode(UpdateCheckResponse{
-			HasUpdate:      false,
-			CurrentVersion: ver,
-			LatestVersion:  ver,
-			Message:        "更新检查正在进行中",
-		})
+		// 通道已满，说明已有一次更新在进行
+		_ = json.NewEncoder(w).Encode(UpdateResponse{Started: true, Message: "更新已在进行中"})
 	}
 }

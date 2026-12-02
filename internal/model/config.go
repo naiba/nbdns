@@ -42,6 +42,10 @@ type Config struct {
 	FilterLists               []string         `json:"filter_lists,omitempty"`                 // AdGuard DNS / hosts files, relative to data/
 	FilterUpdateIntervalHours int              `json:"filter_update_interval_hours,omitempty"` // Default 24; negative disables periodic updates
 
+	// AutoUpdate defaults to true. false stops periodic update checks; updates
+	// can still be installed from the dashboard.
+	AutoUpdate *bool `json:"auto_update,omitempty"`
+
 	Debug     bool `json:"debug,omitempty"`
 	Profiling bool `json:"profiling,omitempty"`
 
@@ -53,6 +57,11 @@ type Config struct {
 	StatsSaveInterval int `json:"stats_save_interval,omitempty"` // Default: 5 minutes
 
 	ecsBlackholes ecsBlackholeMemory // Shared by all upstreams of this configuration
+}
+
+// AutoUpdateEnabled reports whether new releases are installed automatically.
+func (c *Config) AutoUpdateEnabled() bool {
+	return c.AutoUpdate == nil || *c.AutoUpdate
 }
 
 // ECSBlackholeFallbackEnabled defaults to true so geo-blocked ECS answers work without configuration.

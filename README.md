@@ -66,6 +66,7 @@ Complete configuration JSON Schema: [data/config.schema.json](data/config.schema
 | `web_addr`       | Web dashboard and DoH service port                                  | `0.0.0.0:8854` |
 | `web_auth` | Dashboard HTTP Basic authentication `{"username": "...", "password": "..."}` (DoH keeps `doh_server`) | Optional |
 | `web_allowed_hosts` | Extra host names the dashboard may be opened by (e.g. behind a reverse proxy) | `[]` |
+| `auto_update` | Install new releases automatically; `false` leaves only manual installation from the dashboard | `true` |
 | `client_name_server` | DNS server answering PTR queries for LAN clients (usually the DHCP server, e.g. `192.0.2.1`), used to show device names | Optional |
 | `ecs` | Global ECS CIDR inherited by upstreams | Empty (no ECS) |
 | `ecs_blackhole_fallback` | Retry ECS answers containing special-use addresses (e.g. `169.254.0.2`) or REFUSED without ECS | `true` |
@@ -142,15 +143,24 @@ With `built_in_cache` enabled, frequently used DNS replies are served from a hot
 
 ### :chart_with_upwards_trend: Web Monitoring Dashboard
 Visit `http://localhost:8854` to view:
-- The last 24 hours: queries, cache hit rate, blocked and failed queries, with an hourly trend chart. Hourly counters survive restarts; lifetime totals are shown below them
-- DNS diagnosis: enter a name to see whether a custom record or filter rule applies, which upstreams it is routed to, each upstream's answer and latency, the cache entry, and whether dnsmasq rebind protection would drop the answer. Diagnosis asks upstreams directly and changes neither statistics nor the cache
-- Upstream servers currently configured, with last-24-hour error rate, average and P95 latency of valid answers, and last use in browser local time. Statistics of upstreams removed from the configuration are discarded at startup
-- DNS subscription status (rule counts, refresh errors) and the ECS blackhole repair panel
-- Top 10 clients, Top 50 resolved, blocked and failed domains, and per-domain client request breakdowns. Failed domains (all upstreams failed, i.e. SERVFAIL unless stale cache is served) list the upstreams that failed, or that the query was rejected by `max_concurrent_queries`. With `client_name_server` set, clients are labeled with their PTR names, looked up in the background and cached for an hour
-- Top 50 domains answered with private or reserved addresses (those dnsmasq `private_net` rejects: 10/8, 172.16/12, 192.168/16, 100.64/10, 127/8, 169.254/16, documentation ranges, `::1`, `fe80::/10`, `fd00::/8`, ...). Behind dnsmasq with rebind protection, clients get an empty answer for these names and dnsmasq logs nothing by default; add the ones you need to `rebind_domain`. Cache hits are counted too
-- Statistics reset; runtime status in the footer, which links to the project and to the release notes of the running version
+- A status line that says whether anything needs attention: an upstream with a high error rate or very slow answers, a burst of failed queries, or a subscription that failed to update
+- The last 24 hours: queries, cache hit rate, upstream queries, blocked and failed queries, and expired answers served, with an hourly trend chart. Hourly counters survive restarts
+- Rankings for the last 24 hours or the last 7 days: devices, resolved, blocked and failed domains, and domains answered with private addresses. Click a device to see only its domains; click a domain to diagnose it. Failed domains (all upstreams failed) show the reason; private-address answers (the ranges dnsmasq `private_net` rejects) are the ones dnsmasq rebind protection turns into empty replies, to be added to `rebind_domain` when needed. With `client_name_server` set, devices are labeled with their PTR names
+- DNS diagnosis: for a name, whether a custom record or filter rule applies, which upstreams it is routed to, each upstream's answer and latency, the cache entry, and what the device receives. Diagnosis asks upstreams directly and changes neither statistics nor the cache
+- Upstream servers currently configured, with last-24-hour error rate and average and P95 latency of valid answers; subscription status; and the ECS repair list
+- Explanations behind the "?" buttons, so they are also available on phones
+
+Rankings are kept per hour (24 hours) and per UTC day (7 days) in bounded buckets using the Space-Saving algorithm, so a newly popular name enters the ranking; rare names may be slightly undercounted. They are saved with the statistics. Lifetime rankings of versions before v2.7.0 are discarded on upgrade: once full they no longer admitted new names.
+
+The page polls a light snapshot every 3 seconds (`/api/stats?rankings=0`) and the rankings every 30 seconds (`/api/stats?window=24h|7d`, optionally `&client=<address>`), and only redraws what changed.
+
+"检查更新" only reports whether a newer release exists (`POST /api/check-update`); installing it and restarting is a second, confirmed step (`POST /api/update`). See [Updates](#updates).
 
 The dashboard shows which device resolved which domain, so it is protected against other web pages: API responses carry no CORS headers, state-changing requests from other sites are rejected, and requests are only accepted for IP addresses, `localhost`, single-label names and names under `.lan`, `.local`, `.localdomain`, `.home`, `.home.arpa`, `.internal` or `.localhost`, which blocks DNS rebinding. Add other names, such as a reverse-proxy domain, to `web_allowed_hosts`. Set `web_auth` to require a password; it also covers `/api/*` and pprof, but not DoH.
+
+### Updates
+
+Released builds check GitHub for a newer release at startup and every 40 to 60 minutes, install it and exit so the service manager restarts them; set `"auto_update": false` to install only from the dashboard. A release is installed only if it is newer than the running version and the downloaded archive matches the `<archive>.sha256` published with it; a release without that file is refused and the error is logged. The checksum comes from the same release, so it catches corrupted or truncated downloads, not a compromised release.
 
 ### :lock: DoH (DNS over HTTPS)
 DoH service shares the same port as the web dashboard, accessible at: `/dns-query`

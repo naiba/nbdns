@@ -6,32 +6,45 @@
     <meta name="color-scheme" content="light dark">
     <title>NbDNS</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌐</text></svg>">
-    <link rel="stylesheet" href="style.css?v=5.1.0">
+    <link rel="stylesheet" href="style.css?v=6.0.0">
 </head>
 <body>
     <nav>
         <div class="nav-inner">
             <div class="brand">NbDNS</div>
             <div class="nav-right">
-                <span class="refresh-hint" id="last-update" title="距下次刷新">加载中</span>
-                <button id="check-update-btn" class="text-btn" title="检查并安装新版本">检查更新</button>
-                <button id="theme-toggle-btn" class="icon-btn" title="切换主题">◐</button>
+                <span class="muted" id="update-status" role="status" aria-live="polite"></span>
+                <button id="check-update-btn" class="text-btn">检查更新</button>
+                <button id="theme-toggle-btn" class="icon-btn" title="切换主题" aria-label="切换主题">◐</button>
             </div>
         </div>
     </nav>
 
     <main>
-        <section class="card">
+        <section class="card" aria-labelledby="overview-title">
+            <div id="health" class="health" role="status" aria-live="polite">
+                <span class="health-dot" aria-hidden="true"></span>
+                <strong id="health-title">正在加载</strong>
+                <span class="muted" id="health-detail"></span>
+                <ul id="health-issues" hidden></ul>
+            </div>
             <header class="card-head">
-                <h2 title="按小时滚动统计，重启后保留">近 24 小时</h2>
+                <h2 id="overview-title">近 24 小时</h2>
+                <button class="help-btn" aria-controls="overview-help" aria-expanded="false" aria-label="说明">?</button>
             </header>
+            <div class="help" id="overview-help" hidden>
+                <p><b>缓存命中率</b>：查过缓存的请求里，直接用缓存应答的比例。被拦截的请求和自定义记录不查缓存，不计入。</p>
+                <p><b>查询上游</b>：缓存里没有或已过期，需要去上游服务器查询的次数。</p>
+                <p><b>过期应答</b>：上游超过 1.8 秒没回应或查询失败时，先用已过期的缓存结果应答的次数。上游正常时不会使用过期结果。</p>
+                <p>缓存快到期的热门域名会在后台提前刷新，近 24 小时 <b id="recent-prefetched">-</b> 次。数据按小时统计，重启后保留。</p>
+            </div>
             <dl class="stats">
                 <div><dt>查询</dt><dd id="recent-queries">-</dd></div>
-                <div><dt title="命中 ÷（命中 + 回源）；拦截和自定义记录不查缓存，不计入">缓存命中率</dt><dd id="recent-hit-rate">-</dd></div>
-                <div><dt>命中 / 回源</dt><dd id="recent-cache">-</dd></div>
+                <div><dt>缓存命中率</dt><dd id="recent-hit-rate">-</dd></div>
+                <div><dt>查询上游</dt><dd id="recent-misses">-</dd></div>
                 <div><dt>拦截</dt><dd id="recent-blocked">-</dd></div>
-                <div><dt>失败</dt><dd id="recent-failed">-</dd></div>
-                <div><dt title="预取：缓存条目在 TTL 最后 10% 内被查询时后台提前刷新。兜底：上游 1.8 秒未应答或失败时返回过期结果（RFC 8767）">预取 / 兜底</dt><dd id="recent-prefetched">-</dd></div>
+                <div><dt>解析失败</dt><dd id="recent-failed">-</dd></div>
+                <div><dt>过期应答</dt><dd id="recent-stale">-</dd></div>
             </dl>
             <div class="trend">
                 <svg id="trend-chart" class="trend-chart" viewBox="0 0 720 96" preserveAspectRatio="none" role="img" aria-label="近 24 小时每小时查询数"></svg>
@@ -43,22 +56,105 @@
                 </div>
             </div>
             <div class="lifetime">
-                <span class="muted" id="stats-duration" title="统计开始以来的时长">累计</span>
+                <span id="stats-duration">累计</span>
                 <span>查询 <b id="total-queries">-</b></span>
-                <span>命中率 <b id="hit-rate">-</b></span>
                 <span>拦截 <b id="blocked-queries">-</b></span>
                 <span>失败 <b id="failed-queries">-</b></span>
-                <span>预取 <b id="prefetched-queries">-</b></span>
-                <span>兜底 <b id="stale-queries">-</b></span>
-                <span>DoH <b id="doh-queries">-</b></span>
-                <button id="reset-stats-btn" class="text-btn danger" title="清空全部统计">重置</button>
+                <button id="reset-stats-btn" class="text-btn danger">清空统计</button>
             </div>
         </section>
 
-        <section class="card">
-            <header class="card-head">
-                <h2 title="直接询问各上游，不计入统计、不写缓存">解析诊断</h2>
+        <section aria-labelledby="rankings-title">
+            <header class="section-head">
+                <h2 id="rankings-title">排行</h2>
+                <div class="segmented" role="group" aria-label="统计时段">
+                    <button data-window="24h" aria-pressed="true">近 24 小时</button>
+                    <button data-window="7d" aria-pressed="false">近 7 天</button>
+                </div>
+                <span class="chip" id="client-filter" hidden>
+                    <span id="client-filter-label"></span>
+                    <button id="client-filter-clear" aria-label="取消设备筛选">✕</button>
+                </span>
+                <button class="help-btn" aria-controls="rankings-help" aria-expanded="false" aria-label="说明">?</button>
             </header>
+            <div class="help card" id="rankings-help" hidden>
+                <p>点<b>设备</b>只看这台设备查询的域名；点<b>域名</b>直接诊断它的解析。请求数包含用缓存应答的请求。</p>
+                <p>设备按 IP 地址区分。配置 <code>client_name_server</code>（通常是分配地址的路由器）后会显示设备名。“本机”是运行 NbDNS 的机器自己发出的查询。</p>
+                <p>每小时、每天各保留有限数量的域名，冷门域名的次数可能略少于实际。近 7 天按自然日（UTC）统计，包含今天。</p>
+            </div>
+            <div class="rankings">
+                <div class="card span-all">
+                    <header class="card-head"><h2>设备</h2></header>
+                    <ol id="top-clients-list" class="client-list">
+                        <li class="empty">暂无数据</li>
+                    </ol>
+                </div>
+                <div class="card">
+                    <header class="card-head"><h2>已解析</h2></header>
+                    <div class="tbl-wrap">
+                        <table class="ranking">
+                            <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要设备</th></tr></thead>
+                            <tbody id="top-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
+                        </table>
+                    </div>
+                    <button class="more-btn" data-list="top-domains-tbody" hidden></button>
+                </div>
+                <div class="card">
+                    <header class="card-head"><h2>已拦截</h2></header>
+                    <div class="tbl-wrap">
+                        <table class="ranking">
+                            <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要设备</th></tr></thead>
+                            <tbody id="top-blocked-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
+                        </table>
+                    </div>
+                    <button class="more-btn" data-list="top-blocked-domains-tbody" hidden></button>
+                </div>
+                <div class="card" id="failed-card" hidden>
+                    <header class="card-head">
+                        <h2>解析失败</h2>
+                        <button class="help-btn" aria-controls="failed-help" aria-expanded="false" aria-label="说明">?</button>
+                    </header>
+                    <div class="help" id="failed-help" hidden>
+                        <p>所有上游都没有给出有效结果的查询。缓存里有过期结果时，设备仍会收到旧结果。</p>
+                        <p>同一个查询失败后，5 秒内不再问上游；连续失败时间隔加倍，最长 60 秒。域名下方是失败原因。</p>
+                    </div>
+                    <div class="tbl-wrap">
+                        <table class="ranking">
+                            <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要设备</th></tr></thead>
+                            <tbody id="top-failed-domains-tbody"></tbody>
+                        </table>
+                    </div>
+                    <button class="more-btn" data-list="top-failed-domains-tbody" hidden></button>
+                </div>
+                <div class="card" id="private-card" hidden>
+                    <header class="card-head">
+                        <h2>解析到内网地址</h2>
+                        <button class="help-btn" aria-controls="private-help" aria-expanded="false" aria-label="说明">?</button>
+                    </header>
+                    <div class="help" id="private-help" hidden>
+                        <p>这些域名的解析结果里有内网或保留地址（如 10.x、192.168.x）。</p>
+                        <p>如果 NbDNS 前面还有开启了“防重绑定”的 dnsmasq，这类结果会被它丢弃，设备只会得到空结果。确实需要访问的域名，请加入 dnsmasq 的 <code>rebind_domain</code> 白名单。</p>
+                    </div>
+                    <div class="tbl-wrap">
+                        <table class="ranking">
+                            <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要设备</th></tr></thead>
+                            <tbody id="top-private-answer-domains-tbody"></tbody>
+                        </table>
+                    </div>
+                    <button class="more-btn" data-list="top-private-answer-domains-tbody" hidden></button>
+                </div>
+            </div>
+        </section>
+
+        <section class="card" id="diagnose-card" aria-labelledby="diagnose-title">
+            <header class="card-head">
+                <h2 id="diagnose-title">解析诊断</h2>
+                <button class="help-btn" aria-controls="diagnose-help" aria-expanded="false" aria-label="说明">?</button>
+            </header>
+            <div class="help" id="diagnose-help" hidden>
+                <p>输入域名，查看它交给哪个上游、每个上游的结果和耗时、缓存里的结果，以及设备最终会收到什么。</p>
+                <p>诊断会直接询问每个上游，不计入统计，也不会改动缓存。</p>
+            </div>
             <form id="diagnose-form" class="diagnose-form" autocomplete="off">
                 <input id="diagnose-name" type="text" placeholder="输入要诊断的域名" aria-label="要诊断的域名" required>
                 <select id="diagnose-type" aria-label="记录类型">
@@ -69,15 +165,20 @@
             <div id="diagnose-result" class="diagnose-result" aria-live="polite" hidden></div>
         </section>
 
-        <section class="card">
+        <section class="card" aria-labelledby="upstream-title">
             <header class="card-head">
-                <h2>上游</h2>
-                <span class="muted" title="错误率与延迟按近 24 小时计算，延迟只统计有效应答；悬停查询数和错误率可看累计">近 24 小时</span>
+                <h2 id="upstream-title">上游服务器</h2>
+                <span class="muted">近 24 小时</span>
+                <button class="help-btn" aria-controls="upstream-help" aria-expanded="false" aria-label="说明">?</button>
             </header>
+            <div class="help" id="upstream-help" hidden>
+                <p>只显示配置文件里的上游。延迟只统计有效应答；P95 表示 95% 的查询快于这个时间。</p>
+                <p>把鼠标停在查询数或错误率上（手机上长按）可以看累计数字。</p>
+            </div>
             <div class="tbl-wrap">
                 <table>
                     <thead>
-                        <tr><th>地址</th><th class="num">查询</th><th class="num">错误率</th><th class="num hide-sm">平均延迟</th><th class="num">P95</th><th class="hide-sm">最后使用</th></tr>
+                        <tr><th>地址</th><th class="num">查询</th><th class="num">错误率</th><th class="num hide-sm">平均延迟</th><th class="num">P95 延迟</th><th class="hide-sm">最后使用</th></tr>
                     </thead>
                     <tbody id="upstream-tbody">
                         <tr><td colspan="6" class="empty">暂无数据</td></tr>
@@ -95,112 +196,49 @@
             </div>
         </section>
 
-        <section class="card">
+        <section class="card" aria-labelledby="filter-title">
             <header class="card-head">
-                <h2>拦截订阅</h2>
-                <span class="muted" id="filter-summary">-</span>
+                <h2 id="filter-title">拦截订阅</h2>
+                <span class="muted" id="filter-summary"></span>
             </header>
             <div class="tbl-wrap" id="filter-sources-wrap" hidden>
                 <table>
-                    <thead><tr><th>来源</th><th class="num">规则</th><th class="num">未支持</th><th>状态</th><th class="hide-sm">最近更新</th></tr></thead>
+                    <thead><tr><th>来源</th><th class="num">规则</th><th class="num">不支持</th><th>状态</th><th class="hide-sm">最近更新</th></tr></thead>
                     <tbody id="filter-sources"></tbody>
                 </table>
             </div>
             <p class="empty" id="filter-empty">未配置拦截订阅</p>
         </section>
 
-        <section class="card">
-            <header class="card-head">
-                <h2 title="部分服务对特定地区的 ECS 返回 169.254.x.x 等不可用地址或 REFUSED。检测到后去掉 ECS 重查，只采用成功的结果；修复过的域名 24 小时内直接不带 ECS 查询。配置 &quot;ecs_blackhole_fallback&quot;: false 可关闭">ECS 修复</h2>
-                <span class="status" id="ecs-fix-status" data-status="">-</span>
+        <details class="card" id="ecs-card">
+            <summary class="card-head">
+                <h2>ECS 修复</h2>
+                <span class="status" id="ecs-fix-status" data-status=""></span>
                 <span class="muted" id="ecs-fix-summary"></span>
-            </header>
+            </summary>
+            <div class="help">
+                <p>NbDNS 可以在查询里附带你的大致网段（ECS），让网站分配就近的服务器。有些网站会对某些地区的网段返回不可用的地址，或者直接拒绝解析（REFUSED）。</p>
+                <p>遇到这种情况，NbDNS 会去掉网段重查一次，只采用成功的结果，并在 24 小时内对这个域名不再附带网段。“无地址”表示重查成功，但这类查询本来就没有地址记录。</p>
+                <p>在配置里设置 <code>"ecs_blackhole_fallback": false</code> 可以关闭。</p>
+            </div>
             <div class="tbl-wrap">
                 <table class="ecs-fix-table">
                     <thead>
-                        <tr><th>域名</th><th class="hide-sm">ECS 返回</th><th>修复后</th><th class="num">次数</th><th class="hide-sm">最近</th></tr>
+                        <tr><th>域名</th><th class="hide-sm">原结果</th><th>修复后</th><th class="num">次数</th><th class="hide-sm">最近</th></tr>
                     </thead>
-                    <tbody id="ecs-fix-tbody">
-                        <tr><td colspan="5" class="empty">加载中</td></tr>
-                    </tbody>
+                    <tbody id="ecs-fix-tbody"></tbody>
                 </table>
             </div>
             <button class="more-btn" data-list="ecs-fix-tbody" hidden></button>
-        </section>
-
-        <section class="rankings">
-            <div class="card span-all">
-                <header class="card-head">
-                    <h2 title="配置 client_name_server 后显示设备名，悬停查看地址">客户端</h2>
-                    <span class="muted">累计</span>
-                </header>
-                <ol id="top-clients-list" class="client-list">
-                    <li class="empty">暂无数据</li>
-                </ol>
-            </div>
-            <div class="card">
-                <header class="card-head">
-                    <h2 title="含缓存命中，靠前的多是频繁重复查询的设备">已解析</h2>
-                    <span class="muted">累计</span>
-                </header>
-                <div class="tbl-wrap">
-                    <table class="ranking">
-                        <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要客户端</th></tr></thead>
-                        <tbody id="top-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
-                    </table>
-                </div>
-                <button class="more-btn" data-list="top-domains-tbody" hidden></button>
-            </div>
-            <div class="card">
-                <header class="card-head">
-                    <h2 title="命中过滤规则，直接返回 NXDOMAIN">已拦截</h2>
-                    <span class="muted">累计</span>
-                </header>
-                <div class="tbl-wrap">
-                    <table class="ranking">
-                        <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要客户端</th></tr></thead>
-                        <tbody id="top-blocked-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
-                    </table>
-                </div>
-                <button class="more-btn" data-list="top-blocked-domains-tbody" hidden></button>
-            </div>
-            <div class="card">
-                <header class="card-head">
-                    <h2 title="上游全部失败的查询；有过期缓存时客户端仍会收到旧应答。失败后 5 秒起按次翻倍、最长 60 秒内不再重试上游">解析失败</h2>
-                    <span class="muted">累计</span>
-                </header>
-                <div class="tbl-wrap">
-                    <table class="ranking">
-                        <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要客户端</th></tr></thead>
-                        <tbody id="top-failed-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
-                    </table>
-                </div>
-                <button class="more-btn" data-list="top-failed-domains-tbody" hidden></button>
-            </div>
-            <div class="card">
-                <header class="card-head">
-                    <h2 title="应答含内网/保留地址；经开启防重绑定的 dnsmasq 转发时客户端只会得到空应答，需要时加入 rebind_domain 白名单">私有地址应答</h2>
-                    <span class="muted">累计</span>
-                </header>
-                <div class="tbl-wrap">
-                    <table class="ranking">
-                        <thead><tr><th class="rank">#</th><th>域名</th><th class="num">请求</th><th>主要客户端</th></tr></thead>
-                        <tbody id="top-private-answer-domains-tbody"><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
-                    </table>
-                </div>
-                <button class="more-btn" data-list="top-private-answer-domains-tbody" hidden></button>
-            </div>
-        </section>
+        </details>
     </main>
 
     <footer>
-        <span>运行 <b id="uptime">-</b></span>
-        <span>内存 <b id="mem-alloc">-</b> / <b id="mem-sys">-</b></span>
-        <span>协程 <b id="goroutines">-</b></span>
-        <span>GC <b id="num-gc">-</b></span>
+        <span>已运行 <b id="uptime">-</b></span>
+        <span>内存 <b id="mem-alloc">-</b></span>
         <span><a href="https://github.com/naiba/nbdns" target="_blank" rel="noopener">NbDNS</a> <a id="version-display" href="https://github.com/naiba/nbdns/releases" target="_blank" rel="noopener" title="发布说明">v0.0.0</a></span>
     </footer>
 
-    <script src="app.js?v=5.1.0"></script>
+    <script src="app.js?v=6.0.0"></script>
 </body>
 </html>

@@ -35,18 +35,15 @@ func TestDashboardAPIsDoNotAllowCrossOriginReads(t *testing.T) {
 	}
 }
 
-// A GET that triggers a self-update can be fired by an <img> on any page.
-func TestCheckUpdateRequiresPost(t *testing.T) {
-	mux, checks := dashboardRoutes(t)
-	response := httptest.NewRecorder()
-	mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/check-update", nil))
-	if response.Code != http.StatusMethodNotAllowed || len(checks) != 0 {
-		t.Errorf("GET check-update: status %d, triggered %d", response.Code, len(checks))
-	}
-	response = httptest.NewRecorder()
-	mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/check-update", nil))
-	if response.Code != http.StatusOK || len(checks) != 1 {
-		t.Errorf("POST check-update: status %d, triggered %d", response.Code, len(checks))
+// A GET that installs an update or queries GitHub can be fired by an <img> on any page.
+func TestUpdateEndpointsRequirePost(t *testing.T) {
+	mux, updates := dashboardRoutes(t)
+	for _, path := range []string{"/api/check-update", "/api/update"} {
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusMethodNotAllowed || len(updates) != 0 {
+			t.Errorf("GET %s: status %d, triggered %d", path, response.Code, len(updates))
+		}
 	}
 }
 

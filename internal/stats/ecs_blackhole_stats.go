@@ -45,6 +45,9 @@ type ECSBlackholeStats struct {
 	Status  string                   `json:"status,omitempty"`
 	Fixed   uint64                   `json:"fixed"`
 	Domains []ECSBlackholeDomainJSON `json:"domains"`
+	// DomainCount and LastFixed summarize Domains; light snapshots omit the list.
+	DomainCount int       `json:"domain_count"`
+	LastFixed   time.Time `json:"last_fixed"`
 }
 
 type ecsBlackholeDomain struct {
@@ -155,10 +158,18 @@ func (s *Stats) ecsBlackholeDomainsLocked(limit int) []ECSBlackholeDomainJSON {
 	return result
 }
 
-func (s *Stats) ecsBlackholeSnapshot() ECSBlackholeStats {
+func (s *Stats) ecsBlackholeSnapshot(withDomains bool) ECSBlackholeStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return ECSBlackholeStats{Fixed: s.ecsBlackholeFixed, Domains: s.ecsBlackholeDomainsLocked(ecsBlackholeDomainLimit)}
+	domains := s.ecsBlackholeDomainsLocked(ecsBlackholeDomainLimit)
+	result := ECSBlackholeStats{Fixed: s.ecsBlackholeFixed, Domains: []ECSBlackholeDomainJSON{}, DomainCount: len(domains)}
+	if len(domains) > 0 {
+		result.LastFixed = domains[0].LastSeen
+	}
+	if withDomains {
+		result.Domains = domains
+	}
+	return result
 }
 
 // PersistentECSBlackhole is stored in stats.json; domains are ordered oldest first.

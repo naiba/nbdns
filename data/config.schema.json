@@ -111,6 +111,11 @@
       "default": "",
       "description": "为局域网客户端提供 PTR 反查的 DNS 服务器 host 或 host:port（默认端口 53），通常是 DHCP 服务器；面板据此显示设备名。留空不反查。"
     },
+    "auto_update": {
+      "type": "boolean",
+      "default": true,
+      "description": "是否自动安装新版本（每 40–60 分钟检查一次，安装后重启）。设为 false 后只能在面板里手动安装。下载的发布包须通过 SHA-256 校验。"
+    },
     "filter_lists": {
       "type": "array",
       "default": [],

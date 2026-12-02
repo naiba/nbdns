@@ -14,15 +14,6 @@ import (
 	"github.com/naiba/nbdns/pkg/utils"
 )
 
-// 每个域名只保留有限数量的高频客户端候选。榜单只展示 Top 10，额外容量用于
-// 避免普通流量波动频繁淘汰候选，同时阻止伪造大量客户端地址造成内存无限增长。
-const maxClientsPerDomain = 64
-
-const (
-	topClientLimit = 10
-	topDomainLimit = 50
-)
-
 // ErrSaveInProgress means a previous save has not finished, typically because
 // storage is stalled; the caller should simply retry on its next interval.
 var ErrSaveInProgress = errors.New("previous stats save still in progress")
@@ -46,6 +37,7 @@ type StatsRecorder interface {
 	RecordPrivateAnswerQuery(clientIP, domain string)
 	RecordECSBlackholeFallback(event ECSBlackholeEvent)
 	GetSnapshot() StatsSnapshot
+	Snapshot(options SnapshotOptions) StatsSnapshot
 	Reset()
 	Save(dataPath string) error
 	Load(dataPath string) error
@@ -78,15 +70,12 @@ type Stats struct {
 	saveSlot         chan struct{}
 	beforeStatsWrite func() // Test hook
 
-	// Top N 统计
-	topClients        *TopNTracker // 客户端 IP Top N
-	topDomains        *TopNTracker // 已解析域名 Top N
-	topBlockedDomains *TopNTracker // 被拦截域名 Top N
-	// 应答含私有地址的域名 Top N：经 dnsmasq 转发时会被其防重绑定丢弃。
-	topPrivateAnswerDomains *TopNTracker
-	// 解析失败（返回 SERVFAIL）的域名：同一域名分别记录客户端和失败原因。
-	topFailedDomains *TopNTracker
-	failedReasons    *TopNTracker
+	// 滚动窗口排行（近 24 小时 / 近 7 天），见 rankings.go。
+	clientRanking  windowedRanking // 客户端 IP
+	domainRanking  windowedRanking // 已解析域名
+	blockedRanking windowedRanking // 被拦截域名
+	privateRanking windowedRanking // 应答含私有地址的域名：经 dnsmasq 转发时会被其防重绑定丢弃
+	failedRanking  windowedRanking // 解析失败的域名，附失败原因
 
 	// ECS 黑洞自动修复统计（由 mu 保护）
 	ecsBlackholeFixed    uint64
@@ -108,18 +97,12 @@ type UpstreamStats struct {
 func NewStats() *Stats {
 	now := time.Now()
 	return &Stats{
-		StartTime:               now,
-		StatsStartTime:          now,
-		upstreamStats:           make(map[string]*UpstreamStats),
-		saveSlot:                make(chan struct{}, 1),
-		ecsBlackholeDomains:     make(map[string]*ecsBlackholeDomain),
-		topClients:              NewTopNTracker(100), // 最多保留 100 个客户端 IP
-		topDomains:              NewTopNTracker(200), // 最多保留 200 个域名
-		topBlockedDomains:       NewTopNTracker(200), // 最多保留 200 个被拦截域名
-		topPrivateAnswerDomains: NewTopNTracker(200),
-		topFailedDomains:        NewTopNTracker(200),
-		failedReasons:           NewTopNTracker(200),
-		now:                     time.Now,
+		StartTime:           now,
+		StatsStartTime:      now,
+		upstreamStats:       make(map[string]*UpstreamStats),
+		saveSlot:            make(chan struct{}, 1),
+		ecsBlackholeDomains: make(map[string]*ecsBlackholeDomain),
+		now:                 time.Now,
 	}
 }
 
@@ -179,12 +162,10 @@ const (
 
 // RecordFailedQuery 记录一次上游失败（即使随后用过期缓存降级应答），并按域名排行。
 func (s *Stats) RecordFailedQuery(clientIP, domain, reason string) {
+	now := s.now()
 	s.FailedQueries.Add(1)
-	s.recent.at(s.now()).failed.Add(1)
-	if domain != "" {
-		s.topFailedDomains.Record(domain, clientIP)
-		s.failedReasons.Record(domain, reason)
-	}
+	s.recent.at(now).failed.Add(1)
+	s.failedRanking.record(now, domain, clientIP, reason)
 }
 
 // RetainUpstreams drops statistics of upstreams no longer configured: their
@@ -237,32 +218,24 @@ func (s *Stats) RecordUpstreamQuery(address string, isError bool, latency time.D
 
 // RecordClientQuery 记录一次未被过滤器拦截的客户端查询。
 func (s *Stats) RecordClientQuery(clientIP, domain string) {
-	if clientIP != "" {
-		s.topClients.Record(clientIP, "")
-	}
-	if domain != "" {
-		s.topDomains.Record(domain, clientIP)
-	}
+	now := s.now()
+	s.clientRanking.record(now, clientIP, "", "")
+	s.domainRanking.record(now, domain, clientIP, "")
 }
 
 // RecordBlockedQuery 记录一次被过滤器拦截的查询。
 func (s *Stats) RecordBlockedQuery(clientIP, domain string) {
-	if clientIP != "" {
-		s.topClients.Record(clientIP, "")
-	}
+	now := s.now()
 	s.BlockedQueries.Add(1)
-	s.recent.at(s.now()).blocked.Add(1)
-	if domain != "" {
-		s.topBlockedDomains.Record(domain, clientIP)
-	}
+	s.recent.at(now).blocked.Add(1)
+	s.clientRanking.record(now, clientIP, "", "")
+	s.blockedRanking.record(now, domain, clientIP, "")
 }
 
 // RecordPrivateAnswerQuery 记录一次应答含私有地址（dnsmasq 防重绑定会丢弃）的查询。
 // 该查询已由 RecordClientQuery 计入客户端与已解析域名，这里只单独排行域名。
 func (s *Stats) RecordPrivateAnswerQuery(clientIP, domain string) {
-	if domain != "" {
-		s.topPrivateAnswerDomains.Record(domain, clientIP)
-	}
+	s.privateRanking.record(s.now(), domain, clientIP, "")
 }
 
 // Reset 重置统计数据
@@ -290,13 +263,13 @@ func (s *Stats) Reset() {
 	s.ecsBlackholeFixed = 0
 	s.ecsBlackholeDomains = make(map[string]*ecsBlackholeDomain)
 
-	// 重置 Top N 统计
-	s.topClients.Reset()
-	s.topDomains.Reset()
-	s.topBlockedDomains.Reset()
-	s.topPrivateAnswerDomains.Reset()
-	s.topFailedDomains.Reset()
-	s.failedReasons.Reset()
+	for _, ranking := range s.allRankings() {
+		ranking.reset()
+	}
+}
+
+func (s *Stats) allRankings() []*windowedRanking {
+	return []*windowedRanking{&s.clientRanking, &s.domainRanking, &s.blockedRanking, &s.privateRanking, &s.failedRanking}
 }
 
 // RuntimeStats 运行时统计信息
@@ -365,20 +338,31 @@ type ClientCountJSON struct {
 
 // StatsSnapshot 完整统计快照
 type StatsSnapshot struct {
-	Runtime                 RuntimeStats        `json:"runtime"`                    // 运行时信息
-	Queries                 QueryStats          `json:"queries"`                    // 查询统计
-	Upstreams               []UpstreamStatsJSON `json:"upstreams"`                  // 上游服务器统计
-	TopClients              []TopNItemJSON      `json:"top_clients"`                // Top 客户端 IP
-	TopDomains              []TopNItemJSON      `json:"top_domains"`                // Top 已解析域名
-	TopBlockedDomains       []TopNItemJSON      `json:"top_blocked_domains"`        // Top 被拦截域名
-	TopPrivateAnswerDomains []TopNItemJSON      `json:"top_private_answer_domains"` // Top 应答含私有地址的域名
-	TopFailedDomains        []TopNItemJSON      `json:"top_failed_domains"`         // Top 解析失败的域名
-	Recent                  RecentStats         `json:"recent"`                     // 近 24 小时
-	ECSBlackhole            ECSBlackholeStats   `json:"ecs_blackhole"`              // ECS 黑洞自动修复
+	Runtime      RuntimeStats        `json:"runtime"`       // 运行时信息
+	Queries      QueryStats          `json:"queries"`       // 查询统计
+	Upstreams    []UpstreamStatsJSON `json:"upstreams"`     // 上游服务器统计
+	Recent       RecentStats         `json:"recent"`        // 近 24 小时
+	ECSBlackhole ECSBlackholeStats   `json:"ecs_blackhole"` // ECS 黑洞自动修复
+	Rankings                         // 滚动窗口排行
 }
 
-// GetSnapshot 获取统计快照
-func (s *Stats) GetSnapshot() StatsSnapshot {
+// SnapshotOptions selects what a snapshot contains.
+type SnapshotOptions struct {
+	Window RankingWindow // Ranking period; empty means 24 hours
+	Client string        // Restrict rankings to one client address
+	// Light omits rankings and the ECS repair list. The dashboard polls it every
+	// few seconds; the full snapshot is several times larger and merges every bucket.
+	Light bool
+}
+
+// GetSnapshot 获取完整统计快照（排行为近 24 小时）
+func (s *Stats) GetSnapshot() StatsSnapshot { return s.Snapshot(SnapshotOptions{}) }
+
+// Snapshot 按选项获取统计快照
+func (s *Stats) Snapshot(options SnapshotOptions) StatsSnapshot {
+	if options.Window == "" {
+		options.Window = Window24h
+	}
 	// 运行时信息
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
@@ -470,100 +454,18 @@ func (s *Stats) GetSnapshot() StatsSnapshot {
 		return upstreams[i].Address < upstreams[j].Address
 	})
 
-	// Top N 客户端 IP
-	topClients := make([]TopNItemJSON, 0)
-	for _, item := range s.topClients.GetTopN(topClientLimit) {
-		topClients = append(topClients, TopNItemJSON{
-			Key:   item.Key,
-			Count: item.Count,
-		})
+	snapshot := StatsSnapshot{
+		Runtime:      runtimeStats,
+		Queries:      queryStats,
+		Upstreams:    upstreams,
+		Recent:       s.recent.snapshot(now),
+		ECSBlackhole: s.ecsBlackholeSnapshot(!options.Light),
+		Rankings:     emptyRankings(options.Window),
 	}
-
-	// Top N 已解析及被拦截域名，每个域名附带客户端 Top 10。
-	topDomains := topDomainItems(s.topDomains, topDomainLimit)
-	topBlockedDomains := topDomainItems(s.topBlockedDomains, topDomainLimit)
-	topPrivateAnswerDomains := topDomainItems(s.topPrivateAnswerDomains, topDomainLimit)
-	topFailedDomains := topDomainItems(s.topFailedDomains, topDomainLimit)
-	attachFailureReasons(s.failedReasons, topFailedDomains)
-
-	return StatsSnapshot{
-		Runtime:                 runtimeStats,
-		Queries:                 queryStats,
-		Upstreams:               upstreams,
-		TopClients:              topClients,
-		TopDomains:              topDomains,
-		TopBlockedDomains:       topBlockedDomains,
-		TopPrivateAnswerDomains: topPrivateAnswerDomains,
-		TopFailedDomains:        topFailedDomains,
-		Recent:                  s.recent.snapshot(now),
-		ECSBlackhole:            s.ecsBlackholeSnapshot(),
+	if !options.Light {
+		snapshot.Rankings = s.rankings(now, options.Window, options.Client)
 	}
-}
-
-func attachFailureReasons(reasons *TopNTracker, domains []TopNItemJSON) {
-	reasons.mu.RLock()
-	defer reasons.mu.RUnlock()
-	for i := range domains {
-		item := reasons.items[domains[i].Key]
-		if item == nil {
-			continue
-		}
-		for reason, count := range item.clients {
-			domains[i].Reasons = append(domains[i].Reasons, ReasonCountJSON{Reason: reason, Count: count})
-		}
-		sort.Slice(domains[i].Reasons, func(a, b int) bool {
-			left, right := domains[i].Reasons[a], domains[i].Reasons[b]
-			if left.Count == right.Count {
-				return left.Reason < right.Reason
-			}
-			return left.Count > right.Count
-		})
-	}
-}
-
-func topDomainItems(tracker *TopNTracker, n int) []TopNItemJSON {
-	tracker.mu.RLock()
-	defer tracker.mu.RUnlock()
-
-	// 只复制候选指针，直接为最终入榜项生成客户端 Top 10，避免先深拷贝
-	// 每个域名的完整客户端 map。
-	candidates := make([]*TopNItem, 0, len(tracker.items))
-	for _, item := range tracker.items {
-		candidates = append(candidates, item)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Count == candidates[j].Count {
-			return candidates[i].Key < candidates[j].Key
-		}
-		return candidates[i].Count > candidates[j].Count
-	})
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-
-	result := make([]TopNItemJSON, 0, n)
-	for _, item := range candidates[:n] {
-		clients := make([]ClientCountJSON, 0, len(item.clients))
-		for client, count := range item.clients {
-			clients = append(clients, ClientCountJSON{Client: client, Count: count})
-		}
-		sort.Slice(clients, func(i, j int) bool {
-			if clients[i].Count == clients[j].Count {
-				return clients[i].Client < clients[j].Client
-			}
-			return clients[i].Count > clients[j].Count
-		})
-		if len(clients) > topClientLimit {
-			clients = clients[:topClientLimit]
-		}
-		entry := TopNItemJSON{Key: item.Key, Count: item.Count, TopClients: clients}
-		if len(clients) > 0 {
-			entry.TopClient = clients[0].Client
-			entry.TopClientCount = clients[0].Count
-		}
-		result = append(result, entry)
-	}
-	return result
+	return snapshot
 }
 
 // formatDuration 格式化时长为可读格式
@@ -628,41 +530,23 @@ func itoa(i int) string {
 	return string(buf[pos:])
 }
 
-// TopNTracker 追踪 Top N 项目，内存可控
-type TopNTracker struct {
-	mu       sync.RWMutex
-	items    map[string]*TopNItem
-	maxItems int // 最大保留项目数
-}
-
-// TopNItem Top N 项目统计
-type TopNItem struct {
-	Key       string
-	Count     uint64
-	TopClient string            // 对于域名统计，记录查询最多的客户端 IP
-	clients   map[string]uint64 // 临时记录客户端分布（仅用于找 Top1）
-}
-
 // PersistentStats 持久化统计数据结构
 type PersistentStats struct {
-	StatsStartTime          time.Time                      `json:"stats_start_time"` // 统计开始时间（可持久化）
-	TotalQueries            uint64                         `json:"total_queries"`
-	DoHQueries              uint64                         `json:"doh_queries"`
-	CacheHits               uint64                         `json:"cache_hits"`
-	CacheMisses             uint64                         `json:"cache_misses"`
-	FailedQueries           uint64                         `json:"failed_queries"`
-	BlockedQueries          uint64                         `json:"blocked_queries,omitempty"`
-	Prefetches              uint64                         `json:"prefetches,omitempty"`
-	StaleAnswers            uint64                         `json:"stale_answers,omitempty"`
-	Recent                  []PersistentQueryHour          `json:"recent,omitempty"`
-	Upstreams               map[string]*PersistentUpstream `json:"upstreams"`
-	TopClients              []PersistentTopNItem           `json:"top_clients"`
-	TopDomains              []PersistentTopNItem           `json:"top_domains"`
-	TopBlockedDomains       []PersistentTopNItem           `json:"top_blocked_domains,omitempty"`
-	TopPrivateAnswerDomains []PersistentTopNItem           `json:"top_private_answer_domains,omitempty"`
-	TopFailedDomains        []PersistentTopNItem           `json:"top_failed_domains,omitempty"`
-	FailedReasons           []PersistentTopNItem           `json:"failed_reasons,omitempty"`
-	ECSBlackhole            *PersistentECSBlackhole        `json:"ecs_blackhole,omitempty"`
+	StatsStartTime time.Time                      `json:"stats_start_time"` // 统计开始时间（可持久化）
+	TotalQueries   uint64                         `json:"total_queries"`
+	DoHQueries     uint64                         `json:"doh_queries"`
+	CacheHits      uint64                         `json:"cache_hits"`
+	CacheMisses    uint64                         `json:"cache_misses"`
+	FailedQueries  uint64                         `json:"failed_queries"`
+	BlockedQueries uint64                         `json:"blocked_queries,omitempty"`
+	Prefetches     uint64                         `json:"prefetches,omitempty"`
+	StaleAnswers   uint64                         `json:"stale_answers,omitempty"`
+	Recent         []PersistentQueryHour          `json:"recent,omitempty"`
+	Upstreams      map[string]*PersistentUpstream `json:"upstreams"`
+	// Windowed rankings. The lifetime rankings of earlier versions (top_domains
+	// etc.) were frozen history and are not migrated.
+	Rankings     *PersistentRankings     `json:"rankings,omitempty"`
+	ECSBlackhole *PersistentECSBlackhole `json:"ecs_blackhole,omitempty"`
 }
 
 // PersistentUpstream 持久化上游服务器统计
@@ -672,151 +556,6 @@ type PersistentUpstream struct {
 	Errors       uint64                   `json:"errors"`
 	LastUsed     time.Time                `json:"last_used"`
 	Recent       []PersistentUpstreamHour `json:"recent,omitempty"`
-}
-
-// PersistentTopNItem 持久化 Top N 项目
-type PersistentTopNItem struct {
-	Key       string            `json:"key"`
-	Count     uint64            `json:"count"`
-	TopClient string            `json:"top_client,omitempty"`
-	Clients   map[string]uint64 `json:"clients,omitempty"`
-}
-
-// NewTopNTracker 创建 Top N 追踪器
-func NewTopNTracker(maxItems int) *TopNTracker {
-	if maxItems < 1 {
-		maxItems = 1
-	}
-	return &TopNTracker{
-		items:    make(map[string]*TopNItem),
-		maxItems: maxItems,
-	}
-}
-
-// Reset 清空追踪器，同时保留追踪器本身，避免并发请求持有失效指针。
-func (t *TopNTracker) Reset() {
-	t.mu.Lock()
-	t.items = make(map[string]*TopNItem)
-	t.mu.Unlock()
-}
-
-// Record 记录一次访问（可选关联的客户端 IP）
-func (t *TopNTracker) Record(key, associatedClient string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	item, exists := t.items[key]
-	if !exists {
-		// 如果超过最大数量，复用计数最少的项，避免高基数输入导致持续分配。
-		if len(t.items) >= t.maxItems {
-			item = t.evictLowest()
-			item.Key = key
-			item.Count = 0
-			item.TopClient = ""
-			clear(item.clients)
-		} else {
-			item = &TopNItem{Key: key}
-		}
-		t.items[key] = item
-	}
-
-	item.Count++
-
-	// 如果有关联客户端，记录客户端分布
-	if associatedClient != "" {
-		if item.clients == nil {
-			item.clients = make(map[string]uint64)
-		}
-		if _, exists := item.clients[associatedClient]; !exists && len(item.clients) >= maxClientsPerDomain {
-			item.evictLowestClient()
-		}
-		item.clients[associatedClient]++
-		// 更新 Top1 客户端
-		if item.clients[associatedClient] > item.clients[item.TopClient] {
-			item.TopClient = associatedClient
-		}
-	}
-}
-
-// evictLowestClient 删除请求数最低的客户端候选（不加锁，由调用者加锁）。
-func (item *TopNItem) evictLowestClient() {
-	var lowest string
-	minCount := ^uint64(0)
-	for client, count := range item.clients {
-		if count < minCount || (count == minCount && client > lowest) {
-			lowest = client
-			minCount = count
-		}
-	}
-	if lowest == "" {
-		return
-	}
-	delete(item.clients, lowest)
-	if item.TopClient == lowest {
-		item.TopClient = ""
-		for client, count := range item.clients {
-			if count > item.clients[item.TopClient] || (count == item.clients[item.TopClient] && client < item.TopClient) {
-				item.TopClient = client
-			}
-		}
-	}
-}
-
-// evictLowest 移除并返回计数最少的项（不加锁，由调用者加锁）。
-func (t *TopNTracker) evictLowest() *TopNItem {
-	var minKey string
-	var minCount uint64 = ^uint64(0) // 最大值
-
-	for key, item := range t.items {
-		if item.Count < minCount {
-			minCount = item.Count
-			minKey = key
-		}
-	}
-
-	item := t.items[minKey]
-	delete(t.items, minKey)
-	return item
-}
-
-// GetTopN 获取 Top N 列表
-func (t *TopNTracker) GetTopN(n int) []TopNItem {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-
-	// 先只排序轻量指针，确定前 N 后再复制客户端分布。快照通常只需要 10 项，
-	// 避免为未入榜的域名分配和复制 map。
-	candidates := make([]*TopNItem, 0, len(t.items))
-	for _, item := range t.items {
-		candidates = append(candidates, item)
-	}
-
-	// 按查询次数降序排序
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Count == candidates[j].Count {
-			return candidates[i].Key < candidates[j].Key
-		}
-		return candidates[i].Count > candidates[j].Count
-	})
-
-	// 返回前 N 项
-	if n > len(candidates) {
-		n = len(candidates)
-	}
-	items := make([]TopNItem, 0, n)
-	for _, item := range candidates[:n] {
-		clients := make(map[string]uint64, len(item.clients))
-		for client, count := range item.clients {
-			clients[client] = count
-		}
-		items = append(items, TopNItem{
-			Key:       item.Key,
-			Count:     item.Count,
-			TopClient: item.TopClient,
-			clients:   clients,
-		})
-	}
-	return items
 }
 
 // Save 保存统计数据到 JSON 文件
@@ -862,22 +601,18 @@ func (s *Stats) marshalPersistent() ([]byte, error) {
 
 	// 准备持久化数据
 	persistent := PersistentStats{
-		StatsStartTime:          s.StatsStartTime,
-		TotalQueries:            s.TotalQueries.Load(),
-		DoHQueries:              s.DoHQueries.Load(),
-		CacheHits:               s.CacheHits.Load(),
-		CacheMisses:             s.CacheMisses.Load(),
-		FailedQueries:           s.FailedQueries.Load(),
-		BlockedQueries:          s.BlockedQueries.Load(),
-		Prefetches:              s.Prefetches.Load(),
-		StaleAnswers:            s.StaleAnswers.Load(),
-		Recent:                  s.recent.persistent(now),
-		Upstreams:               make(map[string]*PersistentUpstream),
-		TopClients:              make([]PersistentTopNItem, 0),
-		TopDomains:              make([]PersistentTopNItem, 0),
-		TopBlockedDomains:       make([]PersistentTopNItem, 0),
-		TopPrivateAnswerDomains: make([]PersistentTopNItem, 0),
-		ECSBlackhole:            s.persistentECSBlackholeLocked(),
+		StatsStartTime: s.StatsStartTime,
+		TotalQueries:   s.TotalQueries.Load(),
+		DoHQueries:     s.DoHQueries.Load(),
+		CacheHits:      s.CacheHits.Load(),
+		CacheMisses:    s.CacheMisses.Load(),
+		FailedQueries:  s.FailedQueries.Load(),
+		BlockedQueries: s.BlockedQueries.Load(),
+		Prefetches:     s.Prefetches.Load(),
+		StaleAnswers:   s.StaleAnswers.Load(),
+		Recent:         s.recent.persistent(now),
+		Upstreams:      make(map[string]*PersistentUpstream),
+		ECSBlackhole:   s.persistentECSBlackholeLocked(),
 	}
 
 	// 保存上游服务器统计
@@ -893,35 +628,17 @@ func (s *Stats) marshalPersistent() ([]byte, error) {
 		us.mu.RUnlock()
 	}
 
-	// 深拷贝追踪器数据，避免序列化期间并发请求修改客户端 map。
-	persistent.TopClients = persistentTopNItems(s.topClients)
-	persistent.TopDomains = persistentTopNItems(s.topDomains)
-	persistent.TopBlockedDomains = persistentTopNItems(s.topBlockedDomains)
-	persistent.TopPrivateAnswerDomains = persistentTopNItems(s.topPrivateAnswerDomains)
-	persistent.TopFailedDomains = persistentTopNItems(s.topFailedDomains)
-	persistent.FailedReasons = persistentTopNItems(s.failedReasons)
+	// 深拷贝排行数据，避免序列化期间并发请求修改。
+	persistent.Rankings = &PersistentRankings{
+		Clients: s.clientRanking.persistent(now),
+		Domains: s.domainRanking.persistent(now),
+		Blocked: s.blockedRanking.persistent(now),
+		Private: s.privateRanking.persistent(now),
+		Failed:  s.failedRanking.persistent(now),
+	}
 
 	// 紧凑 JSON：每隔几分钟整份重写，缩进约占文件的三分之一，徒增存储卡写入。
 	return json.Marshal(persistent)
-}
-
-func persistentTopNItems(tracker *TopNTracker) []PersistentTopNItem {
-	tracker.mu.RLock()
-	defer tracker.mu.RUnlock()
-	items := make([]PersistentTopNItem, 0, len(tracker.items))
-	for _, item := range tracker.items {
-		clients := make(map[string]uint64, len(item.clients))
-		for client, count := range item.clients {
-			clients[client] = count
-		}
-		items = append(items, PersistentTopNItem{
-			Key:       item.Key,
-			Count:     item.Count,
-			TopClient: item.TopClient,
-			Clients:   clients,
-		})
-	}
-	return items
 }
 
 // Load 从 JSON 文件加载统计数据
@@ -977,76 +694,14 @@ func (s *Stats) Load(dataPath string) error {
 		s.upstreamStats[addr] = us
 	}
 
-	// 恢复 Top 客户端
-	s.topClients.mu.Lock()
-	for _, pitem := range persistent.TopClients {
-		item := &TopNItem{
-			Key:     pitem.Key,
-			Count:   pitem.Count,
-			clients: make(map[string]uint64),
-		}
-		s.topClients.items[pitem.Key] = item
+	if saved := persistent.Rankings; saved != nil {
+		now := s.now()
+		s.clientRanking.restore(saved.Clients, now)
+		s.domainRanking.restore(saved.Domains, now)
+		s.blockedRanking.restore(saved.Blocked, now)
+		s.privateRanking.restore(saved.Private, now)
+		s.failedRanking.restore(saved.Failed, now)
 	}
-	s.topClients.mu.Unlock()
-
-	// 恢复 Top 域名
-	s.topDomains.mu.Lock()
-	for _, pitem := range persistent.TopDomains {
-		clients, topClient := restoredClients(pitem)
-		item := &TopNItem{
-			Key:       pitem.Key,
-			Count:     pitem.Count,
-			TopClient: topClient,
-			clients:   clients,
-		}
-		s.topDomains.items[pitem.Key] = item
-	}
-	s.topDomains.mu.Unlock()
-
-	// 旧版统计文件没有这些字段时保持为空。
-	restoreDomainItems(s.topBlockedDomains, persistent.TopBlockedDomains)
-	restoreDomainItems(s.topPrivateAnswerDomains, persistent.TopPrivateAnswerDomains)
-	restoreDomainItems(s.topFailedDomains, persistent.TopFailedDomains)
-	restoreDomainItems(s.failedReasons, persistent.FailedReasons)
 
 	return nil
-}
-
-func restoreDomainItems(tracker *TopNTracker, items []PersistentTopNItem) {
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
-	for _, pitem := range items {
-		clients, topClient := restoredClients(pitem)
-		tracker.items[pitem.Key] = &TopNItem{
-			Key:       pitem.Key,
-			Count:     pitem.Count,
-			TopClient: topClient,
-			clients:   clients,
-		}
-	}
-}
-
-func restoredClients(item PersistentTopNItem) (map[string]uint64, string) {
-	clients := make([]ClientCountJSON, 0, len(item.Clients))
-	for client, count := range item.Clients {
-		clients = append(clients, ClientCountJSON{Client: client, Count: count})
-	}
-	sort.Slice(clients, func(i, j int) bool {
-		if clients[i].Count == clients[j].Count {
-			return clients[i].Client < clients[j].Client
-		}
-		return clients[i].Count > clients[j].Count
-	})
-	if len(clients) > maxClientsPerDomain {
-		clients = clients[:maxClientsPerDomain]
-	}
-	restored := make(map[string]uint64, len(clients))
-	for _, client := range clients {
-		restored[client.Client] = client.Count
-	}
-	topClient := item.TopClient
-	if len(clients) > 0 {
-		topClient = clients[0].Client
-	}
-	return restored, topClient
 }

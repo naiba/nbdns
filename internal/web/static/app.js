@@ -1,11 +1,16 @@
-var REFRESH = 3000;
+var FAST_REFRESH = 3000;   // Counters, upstreams and health
+var SLOW_REFRESH = 30000;  // Rankings, subscriptions and the ECS list
 var REPO_URL = 'https://github.com/naiba/nbdns';
-var LIST_PREVIEW = 10; // Rows shown before "显示全部"
-var refreshTimer, countdownTimer, countdown = 0;
-var checkingUpdate = false, resetting = false, diagnosing = false;
+var LIST_PREVIEW = 10;     // Rows shown before "显示全部"
+var fastTimer, slowTimer;
+var resetting = false, diagnosing = false;
 var clientNames = {};
-var recentBlocked = 0;
 var expandedLists = {};
+var rendered = {};         // Last rendered JSON per section, to skip identical re-renders
+var view = { window: '24h', client: '' };
+var latest = { stats: null, filters: null, lists: null };
+var currentVersion = '';
+var pendingVersion = '';
 
 var THEME_CYCLE = ['auto', 'light', 'dark'];
 var THEME_ICON = { auto: '◐', light: '☀', dark: '☾' };
@@ -35,7 +40,8 @@ function toggleTheme() {
 function fmt(n) { return (n || 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
 function pct(n) { return (n || 0).toFixed(1) + '%'; }
 function ratio(part, total) { return total > 0 ? part / total * 100 : 0; }
-function setText(id, value) { document.getElementById(id).textContent = value; }
+function byId(id) { return document.getElementById(id); }
+function setText(id, value) { byId(id).textContent = value; }
 function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) node.className = className;
@@ -49,6 +55,15 @@ function emptyRow(tbody, columns, text) {
 function validTime(iso) { var t = Date.parse(iso); return iso && !isNaN(t) && t > 0; }
 function localTime(iso) { return validTime(iso) ? new Date(iso).toLocaleString() : ''; }
 
+// The page refreshes continuously; rebuilding unchanged tables would drop text
+// selections, open client lists and scroll positions for nothing.
+function changed(key, data) {
+    var json = JSON.stringify(data === undefined ? null : data);
+    if (rendered[key] === json) return false;
+    rendered[key] = json;
+    return true;
+}
+
 function relativeTime(iso) {
     if (!validTime(iso)) return '-';
     var sec = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
@@ -59,7 +74,7 @@ function relativeTime(iso) {
 }
 
 function ms(value) {
-    if (value < 0) return '> 5 s'; // LatencyOverflow: above the largest histogram bound.
+    if (value < 0) return '超过 5 秒'; // LatencyOverflow: above the largest histogram bound.
     if (!value) return '-';
     return value >= 100 ? Math.round(value) + ' ms' : value.toFixed(1) + ' ms';
 }
@@ -74,7 +89,7 @@ function hostOf(address) {
 function isLoopback(address) { return /^127\./.test(address) || address === '::1'; }
 function clientLabel(address) {
     if (!address) return '-';
-    if (clientNames[address]) return clientNames[address];
+    if (clientNames[address]) return clientNames[address].replace(/\.lan$/, '');
     if (isLoopback(address)) return '本机';
     return address;
 }
@@ -83,10 +98,28 @@ function clientTitle(address) {
     return label === address ? address : label + '（' + address + '）';
 }
 
+function clientButton(address, className) {
+    var button = el('button', 'link-btn ' + (className || ''), clientLabel(address));
+    button.title = clientTitle(address) + '\n点击只看这台设备';
+    button.addEventListener('click', function(event) { event.preventDefault(); setClientFilter(address); });
+    return button;
+}
+
+function initHelp() {
+    document.querySelectorAll('.help-btn').forEach(function(button) {
+        button.addEventListener('click', function(event) {
+            event.preventDefault();
+            var panel = byId(button.getAttribute('aria-controls'));
+            panel.hidden = !panel.hidden;
+            button.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true');
+        });
+    });
+}
+
 // Long lists show LIST_PREVIEW rows; the button below toggles the rest and the
-// choice survives the periodic refresh.
+// choice survives refreshes.
 function applyRowLimit(tbodyId, total) {
-    var tbody = document.getElementById(tbodyId);
+    var tbody = byId(tbodyId);
     var button = document.querySelector('.more-btn[data-list="' + tbodyId + '"]');
     var expanded = !!expandedLists[tbodyId];
     tbody.classList.toggle('expanded', expanded);
@@ -102,43 +135,38 @@ function initMoreButtons() {
         button.addEventListener('click', function() {
             var id = button.getAttribute('data-list');
             expandedLists[id] = !expandedLists[id];
-            applyRowLimit(id, document.getElementById(id).rows.length);
+            applyRowLimit(id, byId(id).rows.length);
             if (!expandedLists[id]) button.closest('.card').scrollIntoView({ block: 'nearest' });
         });
     });
 }
 
+// ---- Overview --------------------------------------------------------------
+
 function updateRuntime(r) {
     setText('uptime', r.uptime_str || '-');
-    setText('goroutines', fmt(r.goroutines));
     setText('mem-alloc', fmt(r.mem_alloc_mb) + ' MB');
-    setText('mem-sys', fmt(r.mem_sys_mb) + ' MB');
-    setText('num-gc', fmt(r.num_gc));
     setText('stats-duration', r.stats_duration_str ? '累计 ' + r.stats_duration_str : '累计');
 }
 
 function updateLifetime(q) {
     setText('total-queries', fmt(q.total));
-    setText('hit-rate', pct(q.hit_rate));
     setText('blocked-queries', fmt(q.blocked));
     setText('failed-queries', fmt(q.failed));
-    setText('prefetched-queries', fmt(q.prefetched));
-    setText('stale-queries', fmt(q.stale));
-    setText('doh-queries', fmt(q.doh));
 }
 
 function updateRecent(r) {
     r = r || { hours: [] };
-    recentBlocked = r.blocked || 0;
     setText('recent-queries', fmt(r.queries));
     setText('recent-hit-rate', pct(r.hit_rate));
-    setText('recent-cache', fmt(r.cache_hits) + ' / ' + fmt(r.cache_misses));
+    setText('recent-misses', fmt(r.cache_misses));
     setText('recent-blocked', fmt(r.blocked));
-    setText('recent-prefetched', fmt(r.prefetched) + ' / ' + fmt(r.stale));
-    var failed = document.getElementById('recent-failed');
+    setText('recent-stale', fmt(r.stale));
+    setText('recent-prefetched', fmt(r.prefetched));
+    var failed = byId('recent-failed');
     failed.replaceChildren(document.createTextNode(fmt(r.failed) + ' '), el('span', 'muted', pct(ratio(r.failed, r.queries))));
     failed.classList.toggle('bad', (r.failed || 0) > 0);
-    drawTrend(r.hours || []);
+    if (changed('trend', r.hours)) drawTrend(r.hours || []);
 }
 
 var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -151,8 +179,8 @@ function svgRect(x, y, w, h, className) {
 }
 
 function drawTrend(hours) {
-    var svg = document.getElementById('trend-chart');
-    var axis = document.getElementById('trend-axis');
+    var svg = byId('trend-chart');
+    var axis = byId('trend-axis');
     svg.replaceChildren(); axis.replaceChildren();
     var width = 720, height = 96, slot = width / Math.max(hours.length, 1), bar = slot * 0.7;
     var peak = hours.reduce(function(m, h) { return Math.max(m, h.queries || 0); }, 0);
@@ -163,8 +191,8 @@ function drawTrend(hours) {
         var title = document.createElementNS(SVG_NS, 'title');
         var start = new Date(h.start);
         title.textContent = start.toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) +
-            '\n查询 ' + fmt(h.queries) + '，命中 ' + fmt(h.cache_hits) + '，回源 ' + fmt(h.cache_misses) +
-            '\n拦截 ' + fmt(h.blocked) + '，失败 ' + fmt(h.failed) + '，预取 ' + fmt(h.prefetched) + '，兜底 ' + fmt(h.stale);
+            '\n查询 ' + fmt(h.queries) + '，缓存命中 ' + fmt(h.cache_hits) + '，查询上游 ' + fmt(h.cache_misses) +
+            '\n拦截 ' + fmt(h.blocked) + '，失败 ' + fmt(h.failed) + '，过期应答 ' + fmt(h.stale);
         group.appendChild(title);
         // Hover target spans the whole slot so empty hours still show their tooltip.
         group.appendChild(svgRect(i * slot, 0, slot, height, 'trend-hit'));
@@ -181,17 +209,58 @@ function drawTrend(hours) {
     });
 }
 
+// healthIssues answers "is anything wrong right now?" from data already on the page.
+function healthIssues() {
+    var issues = [];
+    var s = latest.stats;
+    if (!s) return issues;
+    (s.upstreams || []).forEach(function(u) {
+        if (u.recent_queries < 20) return;
+        if (u.recent_error_rate >= 10) issues.push('上游 ' + hostOf(u.address) + ' 近 24 小时错误率 ' + pct(u.recent_error_rate));
+        else if (u.p95_latency_ms < 0 || u.p95_latency_ms > 2000) issues.push('上游 ' + hostOf(u.address) + ' 响应慢，P95 延迟 ' + ms(u.p95_latency_ms));
+    });
+    var hours = (s.recent && s.recent.hours) || [];
+    var lastTwo = hours.slice(-2).reduce(function(sum, h) {
+        return { queries: sum.queries + (h.queries || 0), failed: sum.failed + (h.failed || 0) };
+    }, { queries: 0, failed: 0 });
+    if (lastTwo.failed >= 10 && ratio(lastTwo.failed, lastTwo.queries) >= 5) {
+        issues.push('最近两小时解析失败偏多：' + fmt(lastTwo.failed) + ' 次，占 ' + pct(ratio(lastTwo.failed, lastTwo.queries)));
+    }
+    [['拦截订阅', latest.filters], ['域名列表订阅', latest.lists]].forEach(function(group) {
+        ((group[1] && group[1].sources) || []).forEach(function(source) {
+            if (source.last_error) issues.push(group[0] + '更新失败：' + hostOf(source.source) + (source.from_cache ? '（仍在使用上次的内容）' : ''));
+        });
+    });
+    return issues;
+}
+
+function updateHealth() {
+    var issues = healthIssues();
+    if (!changed('health', issues)) return;
+    var box = byId('health');
+    var list = byId('health-issues');
+    box.className = 'health ' + (issues.length ? 'warn' : 'ok');
+    setText('health-title', issues.length ? issues.length + ' 项需要关注' : '运行正常');
+    setText('health-detail', issues.length ? '' : '上游、订阅和解析失败率都没有异常');
+    list.replaceChildren();
+    issues.forEach(function(issue) { list.appendChild(el('li', '', issue)); });
+    list.hidden = !issues.length;
+}
+
+// ---- Upstreams and subscriptions --------------------------------------------
+
 function updateUpstream(list) {
-    var tb = document.getElementById('upstream-tbody');
+    if (!changed('upstreams', list)) return;
+    var tb = byId('upstream-tbody');
     tb.replaceChildren();
     if (!list || !list.length) { emptyRow(tb, 6, '暂无数据'); return; }
     list.forEach(function(u) {
         var row = el('tr');
         var queries = el('td', 'num', fmt(u.recent_queries));
         queries.title = '累计 ' + fmt(u.total_queries) + ' 次';
-        var errors = el('td', 'num' + (u.recent_error_rate > 10 ? ' error-high' : ''), u.recent_queries ? pct(u.recent_error_rate) : '-');
+        var errors = el('td', 'num' + (u.recent_error_rate >= 10 ? ' bad' : ''), u.recent_queries ? pct(u.recent_error_rate) : '-');
         errors.title = '近 24 小时错误 ' + fmt(u.recent_errors) + ' 次\n累计错误 ' + fmt(u.errors) + ' 次（' + pct(u.error_rate) + '）';
-        var p95 = el('td', 'num' + (u.p95_latency_ms < 0 || u.p95_latency_ms > 1000 ? ' error-high' : ''), ms(u.p95_latency_ms));
+        var p95 = el('td', 'num' + (u.p95_latency_ms < 0 || u.p95_latency_ms > 2000 ? ' bad' : ''), ms(u.p95_latency_ms));
         var used = el('td', 'hide-sm muted', u.last_used ? relativeTime(u.last_used) : '从未');
         used.title = localTime(u.last_used);
         row.append(el('td', 'source-cell mono', u.address || '-'), queries, errors, el('td', 'num hide-sm', ms(u.avg_latency_ms)), p95, used);
@@ -200,14 +269,14 @@ function updateUpstream(list) {
 }
 
 function subscriptionState(source) {
-    if (source.last_error) return source.from_cache ? '更新失败，使用缓存' : '更新失败';
-    if (source.from_cache) return '使用缓存';
+    if (source.last_error) return source.from_cache ? '更新失败，使用上次的内容' : '更新失败';
+    if (source.from_cache) return '使用上次的内容';
     return validTime(source.last_success) ? '正常' : '等待首次下载';
 }
 
 function subscriptionRow(source, columns) {
     var row = el('tr');
-    var state = el('td', source.last_error ? 'error-high' : '', subscriptionState(source));
+    var state = el('td', source.last_error ? 'bad' : '', subscriptionState(source));
     if (source.last_error) state.title = source.last_error;
     var success = el('td', 'hide-sm muted', validTime(source.last_success) ? relativeTime(source.last_success) : '-');
     success.title = localTime(source.last_success);
@@ -218,29 +287,33 @@ function subscriptionRow(source, columns) {
 }
 
 function updateFilters(data) {
+    if (!changed('filters', data)) return;
     var sources = data.sources || [];
     var summary = fmt(data.rules) + ' 条规则';
-    if (data.unsupported) summary += '（' + fmt(data.unsupported) + ' 条不支持）';
-    setText('filter-summary', sources.length ? summary + '，近 24 小时拦截 ' + fmt(recentBlocked) : '');
-    document.getElementById('filter-sources-wrap').hidden = !sources.length;
-    document.getElementById('filter-empty').hidden = !!sources.length;
-    var tbody = document.getElementById('filter-sources');
+    if (data.unsupported) summary += '，另有 ' + fmt(data.unsupported) + ' 条写法不支持';
+    setText('filter-summary', sources.length ? summary : '');
+    byId('filter-sources-wrap').hidden = !sources.length;
+    byId('filter-empty').hidden = !!sources.length;
+    var tbody = byId('filter-sources');
     tbody.replaceChildren();
     sources.forEach(function(source) { tbody.appendChild(subscriptionRow(source, [source.rules, source.unsupported])); });
 }
 
 function updateMatchLists(data) {
+    if (!changed('lists', data)) return;
     var sources = (data && data.sources) || [];
-    document.getElementById('match-lists').hidden = !sources.length;
-    var tbody = document.getElementById('match-lists-tbody');
+    byId('match-lists').hidden = !sources.length;
+    var tbody = byId('match-lists-tbody');
     tbody.replaceChildren();
     sources.forEach(function(source) { tbody.appendChild(subscriptionRow(source, [source.rules])); });
 }
 
+// ---- ECS repairs -----------------------------------------------------------
+
 var ECS_FIX_STATUS = {
-    enabled: { label: '已开启', empty: '暂未发现被 ECS 屏蔽的域名' },
-    disabled: { label: '已关闭', empty: '自动修复已关闭；删除配置中的 "ecs_blackhole_fallback": false 即可开启' },
-    no_ecs: { label: '未配置 ECS', empty: '未向上游发送 ECS，无需修复' }
+    enabled: { label: '已开启', empty: '还没有需要修复的域名' },
+    disabled: { label: '已关闭', empty: '自动修复已关闭' },
+    no_ecs: { label: '未使用 ECS', empty: '没有配置 ECS，不需要修复' }
 };
 
 function makeAddressList(addresses, kind, emptyText, emptyTitle) {
@@ -260,52 +333,63 @@ function makeAddressList(addresses, kind, emptyText, emptyTitle) {
     return wrap;
 }
 
+function updateECSSummary(e) {
+    e = e || {};
+    var info = ECS_FIX_STATUS[e.status] || { label: '' };
+    var status = byId('ecs-fix-status');
+    status.textContent = info.label; status.setAttribute('data-status', e.status || '');
+    setText('ecs-fix-summary', e.domain_count ? '累计修复 ' + fmt(e.fixed) + ' 次，最近一次 ' + relativeTime(e.last_fixed) : '');
+}
+
 function updateECSFixes(e) {
     e = e || {};
-    var info = ECS_FIX_STATUS[e.status] || { label: '', empty: '暂无修复记录' };
-    var status = document.getElementById('ecs-fix-status');
-    status.textContent = info.label; status.setAttribute('data-status', e.status || '');
+    if (!changed('ecs', [e.status, e.domains])) return;
+    var info = ECS_FIX_STATUS[e.status] || { empty: '暂无修复记录' };
     var domains = e.domains || [];
-    var summary = document.getElementById('ecs-fix-summary');
-    summary.textContent = domains.length ? '累计修复 ' + fmt(e.fixed) + ' 次，最近 ' + relativeTime(domains[0].last_seen) : '';
-    summary.title = domains.length ? '列表保留最近修复的 ' + domains.length + ' 个域名；次数不含缓存命中' : '';
-
-    var tb = document.getElementById('ecs-fix-tbody');
+    var tb = byId('ecs-fix-tbody');
     tb.replaceChildren();
     domains.forEach(function(d) {
         var row = el('tr');
         var shown = (d.domain || '-').replace(/\.$/, '');
-        var name = el('td', '', shown);
-        // Small screens hide the blackhole column; show it under the domain instead.
-        name.appendChild(el('div', 'addr-inline-sm', d.reason === 'refused' ? 'REFUSED' : (d.blackhole_addresses || []).join(', ')));
-        name.title = shown + (d.upstream ? '\n上游：' + d.upstream : '') + (d.first_seen ? '\n首次发现：' + localTime(d.first_seen) : '');
-        var blackhole = el('td', 'hide-sm');
+        var name = el('td'); name.appendChild(domainButton(shown));
+        // Small screens hide the original-answer column; show it under the domain instead.
+        name.appendChild(el('div', 'addr-inline-sm', d.reason === 'refused' ? '被拒绝' : (d.blackhole_addresses || []).join(', ')));
+        var original = el('td', 'hide-sm');
         // Refused names have no blackhole addresses: show the rejection itself.
-        blackhole.appendChild(makeAddressList(d.reason === 'refused' ? ['REFUSED'] : d.blackhole_addresses, 'blackhole'));
+        original.appendChild(makeAddressList(d.reason === 'refused' ? ['被拒绝'] : d.blackhole_addresses, 'blackhole'));
         // HTTPS/AAAA repairs often succeed with no records (NODATA): name the query
         // types so an empty cell is not mistaken for a failed repair.
         var types = d.query_types || [];
         var fixed = el('td');
-        fixed.appendChild(makeAddressList(d.public_addresses, 'public',
-            types.length ? '无地址（' + types.join('、') + '）' : '无地址',
-            '去掉 ECS 后上游正常应答，但这类查询没有地址记录（例如 HTTPS 记录不存在），客户端收到正常的空应答而不是 SERVFAIL'));
-        if (types.length) fixed.title = '修复过的查询类型：' + types.join('、');
-        var seen = el('td', 'hide-sm muted', relativeTime(d.last_seen)); seen.title = localTime(d.last_seen);
-        row.append(name, blackhole, fixed, el('td', 'num', fmt(d.count)), seen);
+        fixed.appendChild(makeAddressList(d.public_addresses, 'public', types.length ? '无地址（' + types.join('、') + ' 查询）' : '无地址'));
+        var seen = el('td', 'hide-sm muted', relativeTime(d.last_seen));
+        seen.title = localTime(d.last_seen) + (d.upstream ? '\n上游：' + d.upstream : '');
+        row.append(name, original, fixed, el('td', 'num', fmt(d.count)), seen);
         tb.appendChild(row);
     });
     if (!domains.length) emptyRow(tb, 5, info.empty);
     applyRowLimit('ecs-fix-tbody', domains.length);
 }
 
+// ---- Rankings --------------------------------------------------------------
+
+function domainButton(name) {
+    var button = el('button', 'link-btn domain-text', name);
+    button.title = name + '\n点击诊断这个域名';
+    button.addEventListener('click', function() { diagnoseDomain(name); });
+    return button;
+}
+
 function updateTopClients(list) {
-    var ol = document.getElementById('top-clients-list');
+    if (!changed('clients', [list, clientNames])) return;
+    var ol = byId('top-clients-list');
     ol.replaceChildren();
-    if (!list || !list.length) { ol.appendChild(el('li', 'empty', '暂无数据')); return; }
+    if (!list || !list.length) { ol.appendChild(el('li', 'empty', '这段时间没有查询')); return; }
+    var top = list[0].count || 1;
     list.slice(0, 10).forEach(function(c, i) {
         var item = el('li');
-        var name = el('span', 'client-name', clientLabel(c.key)); name.title = clientTitle(c.key);
-        item.append(el('span', 'rank-no', String(i + 1)), name, el('span', 'client-total', fmt(c.count)));
+        var bar = el('span', 'client-bar'); bar.style.width = Math.max(2, (c.count || 0) / top * 100) + '%';
+        item.append(el('span', 'rank-no', String(i + 1)), clientButton(c.key, 'client-name'), el('span', 'client-total', fmt(c.count)), bar);
         ol.appendChild(item);
     });
 }
@@ -319,20 +403,20 @@ function clientListFor(domain) {
 function makeClientBreakdown(domain, wasOpen) {
     var clients = clientListFor(domain);
     if (!clients.length) return el('span', 'muted', '-');
-    var primary = el('span', 'client-primary', clientLabel(clients[0].client)); primary.title = clientTitle(clients[0].client);
     var count = el('span', 'client-count', fmt(clients[0].count));
     if (clients.length === 1) {
-        var single = el('div', 'client-summary single'); single.append(primary, count); return single;
+        var single = el('div', 'client-summary single');
+        single.append(clientButton(clients[0].client, 'client-primary'), count);
+        return single;
     }
     var details = el('details', 'client-breakdown'); details.open = wasOpen;
     var summary = el('summary', 'client-summary');
-    summary.title = '查看全部客户端';
-    summary.append(primary, count, el('span', 'client-more', '+' + (clients.length - 1)));
+    summary.title = '查看全部设备';
+    summary.append(el('span', 'client-primary', clientLabel(clients[0].client)), count, el('span', 'client-more', '等 ' + clients.length + ' 台'));
     var list = el('ol', 'client-detail');
     clients.forEach(function(item) {
         var row = el('li');
-        var name = el('span', '', clientLabel(item.client)); name.title = clientTitle(item.client);
-        row.append(name, el('b', '', fmt(item.count)));
+        row.append(clientButton(item.client), el('b', '', fmt(item.count)));
         list.appendChild(row);
     });
     details.append(summary, list);
@@ -340,52 +424,83 @@ function makeClientBreakdown(domain, wasOpen) {
 }
 
 function failureReasonText(reason) {
-    if (reason === 'overload') return '并发已满';
-    if (reason === 'no_upstream') return '无上游';
-    if (reason === 'cached_failure') return '退避中';
-    return reason.split(', ').map(hostOf).join('、') + ' 失败';
-}
-
-function failureReasonTitle(reason) {
-    if (reason === 'overload') return '达到 max_concurrent_queries，未发往上游';
+    if (reason === 'overload') return '同时查询太多，未处理';
     if (reason === 'no_upstream') return '没有可用的上游';
-    if (reason === 'cached_failure') return '上游刚失败过，退避期内未重试（RFC 9520）';
-    return '上游均失败：' + reason;
+    if (reason === 'cached_failure') return '刚失败过，暂未重试';
+    return '上游 ' + reason.split(', ').map(hostOf).join('、') + ' 没有给出结果';
 }
 
 function makeFailureReasons(domain) {
     var reasons = domain.reasons || [];
     var note = el('span', 'domain-note');
     note.textContent = reasons.map(function(r) {
-        return failureReasonText(r.reason) + (reasons.length > 1 ? ' ' + fmt(r.count) : '');
-    }).join(' · ');
-    note.title = reasons.map(function(r) { return failureReasonTitle(r.reason) + '：' + fmt(r.count) + ' 次'; }).join('\n');
+        return failureReasonText(r.reason) + (reasons.length > 1 ? ' ' + fmt(r.count) + ' 次' : '');
+    }).join('；');
+    note.title = note.textContent;
     return note;
 }
 
-function updateDomainRanking(list, tbodyId, emptyText, withReasons) {
-    var tb = document.getElementById(tbodyId);
+function updateDomainRanking(list, tbodyId, withReasons, cardId) {
+    list = (list || []).slice(0, 50);
+    if (cardId) byId(cardId).hidden = !list.length;
+    if (!changed(tbodyId, [list, clientNames])) return;
+    var tb = byId(tbodyId);
     var openDomains = {};
     Array.prototype.forEach.call(tb.querySelectorAll('tr[data-domain]'), function(row) {
         if (row.querySelector('details[open]')) openDomains[row.getAttribute('data-domain')] = true;
     });
     tb.replaceChildren();
-    (list || []).slice(0, 50).forEach(function(domain, i) {
+    list.forEach(function(domain, i) {
         var row = el('tr');
-        var domainName = domain.key || '-';
+        var domainName = (domain.key || '-').replace(/\.$/, '');
         row.setAttribute('data-domain', domainName);
         var name = el('td');
-        name.appendChild(el('span', 'domain-text', domainName.replace(/\.$/, '')));
-        name.title = domainName;
+        name.appendChild(domainButton(domainName));
         if (withReasons) name.appendChild(makeFailureReasons(domain));
         var clients = el('td', 'client-cell');
         clients.appendChild(makeClientBreakdown(domain, !!openDomains[domainName]));
         row.append(el('td', 'rank', String(i + 1)), name, el('td', 'num', fmt(domain.count)), clients);
         tb.appendChild(row);
     });
-    if (!tb.rows.length) emptyRow(tb, 4, emptyText);
-    applyRowLimit(tbodyId, (list || []).slice(0, 50).length);
+    if (!list.length) emptyRow(tb, 4, view.client ? '这台设备在这段时间没有记录' : '这段时间没有记录');
+    applyRowLimit(tbodyId, list.length);
 }
+
+function updateRankings(d) {
+    clientNames = d.client_names || {};
+    updateTopClients(d.top_clients);
+    updateDomainRanking(d.top_domains, 'top-domains-tbody');
+    updateDomainRanking(d.top_blocked_domains, 'top-blocked-domains-tbody');
+    updateDomainRanking(d.top_failed_domains, 'top-failed-domains-tbody', true, 'failed-card');
+    updateDomainRanking(d.top_private_answer_domains, 'top-private-answer-domains-tbody', false, 'private-card');
+    var chip = byId('client-filter');
+    chip.hidden = !view.client;
+    if (view.client) { setText('client-filter-label', '设备：' + clientLabel(view.client)); chip.title = view.client; }
+}
+
+function setClientFilter(address) {
+    view.client = address || '';
+    loadSlow();
+    if (address) byId('rankings-title').scrollIntoView({ block: 'nearest' });
+}
+
+function initRankingControls() {
+    document.querySelectorAll('.segmented button').forEach(function(button) {
+        button.addEventListener('click', function() {
+            view.window = button.getAttribute('data-window');
+            document.querySelectorAll('.segmented button').forEach(function(other) {
+                other.setAttribute('aria-pressed', other === button ? 'true' : 'false');
+            });
+            loadSlow();
+        });
+    });
+    byId('client-filter-clear').addEventListener('click', function() { setClientFilter(''); });
+    var ecs = byId('ecs-card');
+    ecs.open = localStorage.getItem('nbdns-ecs-open') === '1';
+    ecs.addEventListener('toggle', function() { localStorage.setItem('nbdns-ecs-open', ecs.open ? '1' : '0'); });
+}
+
+// ---- Diagnosis -------------------------------------------------------------
 
 var SOURCE_LABEL = { custom: '自定义记录', cache: '缓存' };
 
@@ -403,30 +518,32 @@ function servedSource(result) {
     return valid[0] || null;
 }
 
+var RCODE_TEXT = { NOERROR: '成功', NXDOMAIN: '域名不存在', SERVFAIL: '上游出错', REFUSED: '被拒绝' };
+
 function renderDiagnosis(result) {
-    var box = document.getElementById('diagnose-result');
+    var box = byId('diagnose-result');
     box.replaceChildren(); box.hidden = false;
     var summary = el('ul', 'diagnose-summary');
-    summary.appendChild(el('li', '', result.route === 'dedicated' ? '命中 match / match_lists，交给专用上游' : '交给默认上游'));
+    summary.appendChild(el('li', '', result.route === 'dedicated' ? '命中了配置里的域名规则，交给专用上游' : '没有专门的规则，交给默认上游'));
     var sources = result.sources || [];
-    if (sources.some(function(s) { return s.kind === 'custom'; })) summary.appendChild(el('li', '', '有自定义记录：直接返回，不查询上游，也不受拦截规则影响'));
-    else if (result.blocked) summary.appendChild(el('li', 'bad', '命中拦截规则：客户端收到 NXDOMAIN'));
+    if (sources.some(function(s) { return s.kind === 'custom'; })) summary.appendChild(el('li', '', '配置了自定义记录：直接返回，不查询上游，也不受拦截规则影响'));
+    else if (result.blocked) summary.appendChild(el('li', 'bad', '被拦截规则拦下：设备会得到“域名不存在”'));
     var served = servedSource(result);
     if (served) {
-        var answer = served.answers && served.answers.length ? served.answers.join('，') : (served.rcode || '空应答');
-        summary.appendChild(el('li', '', '客户端收到（' + (SOURCE_LABEL[served.kind] || hostOf(served.address)) + '）：' + answer));
+        var answer = served.answers && served.answers.length ? served.answers.join('，') : (RCODE_TEXT[served.rcode] || served.rcode || '空结果');
+        summary.appendChild(el('li', '', '设备会收到（来自' + (SOURCE_LABEL[served.kind] || ' ' + hostOf(served.address)) + '）：' + answer));
         if (served.rebind_blocked) {
-            summary.appendChild(el('li', 'bad', '含内网/保留地址：经开启防重绑定的 dnsmasq 转发时会被丢弃，需要时把域名加入 rebind_domain'));
+            summary.appendChild(el('li', 'bad', '结果里有内网地址：如果前面有开启防重绑定的 dnsmasq，它会丢弃这个结果。需要访问时把域名加入 dnsmasq 的 rebind_domain 白名单'));
         }
     } else if (!result.blocked) {
-        summary.appendChild(el('li', 'bad', '没有上游返回有效应答：客户端收到 SERVFAIL（有过期缓存时返回旧应答）'));
+        summary.appendChild(el('li', 'bad', '没有上游给出有效结果：设备会收到“解析失败”（缓存里有过期结果时返回旧结果）'));
     }
     box.appendChild(summary);
 
     var wrap = el('div', 'tbl-wrap');
     var table = el('table', 'diagnose-table');
     var head = el('tr');
-    [['来源', ''], ['结果', ''], ['应答', ''], ['耗时 / TTL', 'num'], ['dnsmasq', 'hide-sm']].forEach(function(h) { head.appendChild(el('th', h[1], h[0])); });
+    [['来源', ''], ['结果', ''], ['记录', ''], ['耗时 / 剩余有效期', 'num'], ['dnsmasq 防重绑定', 'hide-sm']].forEach(function(h) { head.appendChild(el('th', h[1], h[0])); });
     var thead = el('thead'); thead.appendChild(head);
     var tbody = el('tbody');
     sources.forEach(function(s) {
@@ -434,16 +551,16 @@ function renderDiagnosis(result) {
         var label = el('td', '', SOURCE_LABEL[s.kind] || hostOf(s.address) || '-');
         if (s.address) label.title = s.address;
         var failed = s.error || (s.rcode && s.rcode !== 'NOERROR' && s.rcode !== 'NXDOMAIN');
-        var outcome = el('td', failed ? 'error-high' : '', s.error ? (/deadline|timeout/i.test(s.error) ? '超时' : '错误') : (s.rcode || '-'));
-        if (s.error) outcome.title = s.error;
+        var outcome = el('td', failed ? 'bad' : '', s.error ? (/deadline|timeout/i.test(s.error) ? '超时' : '出错') : (RCODE_TEXT[s.rcode] || s.rcode || '-'));
+        outcome.title = s.error || s.rcode || '';
         var answers = el('td');
         if (s.error) answers.appendChild(el('span', 'muted', '-'));
         else answers.appendChild(makeAddressList(s.answers, 'public', '无记录'));
         var timing = el('td', 'num');
         if (s.kind === 'upstream') timing.textContent = ms(s.latency_ms);
-        else if (s.kind === 'cache') timing.textContent = s.ttl_seconds > 0 ? s.ttl_seconds + ' s' : '已过期';
+        else if (s.kind === 'cache') timing.textContent = s.ttl_seconds > 0 ? s.ttl_seconds + ' 秒' : '已过期';
         else timing.textContent = '-';
-        var rebind = el('td', 'hide-sm ' + (s.rebind_blocked ? 'error-high' : 'muted'), s.rebind_blocked ? '会被丢弃' : '正常');
+        var rebind = el('td', 'hide-sm ' + (s.rebind_blocked ? 'bad' : 'muted'), s.rebind_blocked ? '会被丢弃' : '不受影响');
         row.append(label, outcome, answers, timing, rebind);
         tbody.appendChild(row);
     });
@@ -451,122 +568,189 @@ function renderDiagnosis(result) {
     table.append(thead, tbody); wrap.appendChild(table); box.appendChild(wrap);
 }
 
-async function diagnose(event) {
-    event.preventDefault();
+async function runDiagnosis() {
     if (diagnosing) return;
-    var name = document.getElementById('diagnose-name').value.trim();
+    var name = byId('diagnose-name').value.trim();
     if (!name) return;
-    var type = document.getElementById('diagnose-type').value;
-    var btn = document.getElementById('diagnose-btn');
-    var box = document.getElementById('diagnose-result');
+    var type = byId('diagnose-type').value;
+    var btn = byId('diagnose-btn');
+    var box = byId('diagnose-result');
     try {
         diagnosing = true; btn.disabled = true; btn.textContent = '诊断中…';
         var r = await fetch('/api/diagnose?name=' + encodeURIComponent(name) + '&type=' + encodeURIComponent(type));
         if (!r.ok) {
-            box.hidden = false; box.replaceChildren(el('p', 'error-high', r.status === 400 ? '域名或记录类型无效' : '诊断失败：' + (await r.text())));
+            box.hidden = false; box.replaceChildren(el('p', 'bad', r.status === 400 ? '域名或记录类型不正确' : '诊断失败：' + (await r.text())));
             return;
         }
         renderDiagnosis(await r.json());
     } catch (e) {
-        box.hidden = false; box.replaceChildren(el('p', 'error-high', '诊断失败'));
+        box.hidden = false; box.replaceChildren(el('p', 'bad', '诊断失败，无法连接 NbDNS'));
     } finally { diagnosing = false; btn.disabled = false; btn.textContent = '诊断'; }
 }
 
-function tick() {
-    countdown = Math.max(0, countdown - 1);
-    setText('last-update', countdown + 's');
+function diagnoseDomain(name) {
+    byId('diagnose-name').value = name;
+    byId('diagnose-type').value = 'A';
+    byId('diagnose-card').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    runDiagnosis();
 }
 
-function resetCD() {
-    countdown = REFRESH / 1000;
-    if (countdownTimer) clearInterval(countdownTimer);
-    countdownTimer = setInterval(tick, 1000);
-    tick();
+// ---- Loading ---------------------------------------------------------------
+
+var offline = false;
+function showConnection(ok) {
+    if (ok) {
+        if (offline) { offline = false; rendered.health = undefined; }
+        return;
+    }
+    if (offline) return;
+    offline = true;
+    byId('health').className = 'health bad';
+    setText('health-title', '无法连接 NbDNS');
+    setText('health-detail', '页面上的数据可能已经过时');
+    byId('health-issues').hidden = true;
 }
 
-async function load() {
+async function loadFast() {
     try {
-        var r = await fetch('/api/stats');
+        var r = await fetch('/api/stats?rankings=0');
         if (!r.ok) throw 0;
         var d = await r.json();
-        clientNames = d.client_names || {};
+        latest.stats = d;
+        showConnection(true);
         updateRuntime(d.runtime);
         updateLifetime(d.queries);
         updateRecent(d.recent);
         updateUpstream(d.upstreams);
-        updateECSFixes(d.ecs_blackhole);
-        updateTopClients(d.top_clients);
-        updateDomainRanking(d.top_domains, 'top-domains-tbody', '暂无解析记录');
-        updateDomainRanking(d.top_blocked_domains, 'top-blocked-domains-tbody', '暂无拦截记录');
-        updateDomainRanking(d.top_failed_domains, 'top-failed-domains-tbody', '暂无失败记录', true);
-        updateDomainRanking(d.top_private_answer_domains, 'top-private-answer-domains-tbody', '暂无私有地址应答');
-        var filters = await fetch('/api/filters');
-        if (filters.ok) updateFilters(await filters.json());
-        var lists = await fetch('/api/match-lists');
-        if (lists.ok) updateMatchLists(await lists.json());
-        resetCD();
+        updateECSSummary(d.ecs_blackhole);
+        updateHealth();
     } catch (e) {
-        setText('last-update', '失败');
+        showConnection(false);
     }
 }
 
-function start() { if (refreshTimer) clearInterval(refreshTimer); refreshTimer = setInterval(load, REFRESH); }
-function stop() {
-    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
-    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+async function loadSlow() {
+    try {
+        var query = '/api/stats?window=' + encodeURIComponent(view.window) + (view.client ? '&client=' + encodeURIComponent(view.client) : '');
+        var responses = await Promise.all([fetch(query), fetch('/api/filters'), fetch('/api/match-lists')]);
+        if (responses[0].ok) {
+            var d = await responses[0].json();
+            updateRankings(d);
+            updateECSFixes(d.ecs_blackhole);
+        }
+        if (responses[1].ok) { latest.filters = await responses[1].json(); updateFilters(latest.filters); }
+        if (responses[2].ok) { latest.lists = await responses[2].json(); updateMatchLists(latest.lists); }
+        updateHealth();
+    } catch (e) { /* loadFast reports connection problems */ }
 }
+
+function start() {
+    stop();
+    fastTimer = setInterval(loadFast, FAST_REFRESH);
+    slowTimer = setInterval(loadSlow, SLOW_REFRESH);
+}
+function stop() {
+    if (fastTimer) { clearInterval(fastTimer); fastTimer = null; }
+    if (slowTimer) { clearInterval(slowTimer); slowTimer = null; }
+}
+
+// ---- Version and updates ---------------------------------------------------
 
 async function loadVer() {
     try {
         var r = await fetch('/api/version');
         if (!r.ok) throw 0;
         var d = await r.json();
-        var link = document.getElementById('version-display');
+        currentVersion = d.version;
+        var link = byId('version-display');
         link.textContent = 'v' + d.version;
         if (d.version && d.version !== '0.0.0') link.href = REPO_URL + '/releases/tag/v' + encodeURIComponent(d.version);
     } catch (e) {}
 }
 
-async function checkUpdate() {
-    if (checkingUpdate) return;
-    var btn = document.getElementById('check-update-btn');
+function updateStatus(text, className) {
+    var status = byId('update-status');
+    status.textContent = text; status.className = className || 'muted';
+}
+
+// Checking only asks which version is the newest; installing restarts DNS and
+// therefore needs a second, explicit click.
+async function checkOrInstallUpdate() {
+    var btn = byId('check-update-btn');
+    if (btn.disabled) return;
+    if (pendingVersion) { installUpdate(btn); return; }
     try {
-        checkingUpdate = true; btn.disabled = true; btn.textContent = '检查中…';
+        btn.disabled = true; updateStatus('正在检查…');
         var r = await fetch('/api/check-update', { method: 'POST' });
-        if (!r.ok) throw 0;
         var d = await r.json();
-        alert(d.has_update
-            ? d.message + '\n当前: v' + d.current_version + '\n最新: v' + d.latest_version
-            : d.message + '\n当前: v' + d.current_version);
-    } catch (e) { alert('检查失败'); }
-    finally { checkingUpdate = false; btn.disabled = false; btn.textContent = '检查更新'; }
+        if (!r.ok) { updateStatus(d.message || '检查失败', 'bad'); return; }
+        if (d.has_update) {
+            pendingVersion = d.latest_version;
+            updateStatus('有新版本');
+            btn.textContent = '安装 v' + d.latest_version;
+        } else {
+            updateStatus(d.message || '已是最新版本');
+            setTimeout(function() { if (!pendingVersion) updateStatus(''); }, 6000);
+        }
+    } catch (e) { updateStatus('检查失败，无法连接 NbDNS', 'bad'); }
+    finally { btn.disabled = false; }
+}
+
+async function installUpdate(btn) {
+    if (!confirm('安装 v' + pendingVersion + ' 并重启 NbDNS？重启时 DNS 解析会中断几秒。')) return;
+    try {
+        btn.disabled = true;
+        var before = await (await fetch('/api/version')).json();
+        var r = await fetch('/api/update', { method: 'POST' });
+        if (!r.ok) throw 0;
+        updateStatus('正在下载并安装，完成后页面会自动刷新…');
+        var deadline = Date.now() + 180000;
+        var poll = setInterval(async function() {
+            try {
+                var v = await (await fetch('/api/version')).json();
+                if (v.version !== before.version) { clearInterval(poll); location.reload(); return; }
+                // The attempt finished without a new version: it failed or found nothing newer.
+                if (v.update_attempts > before.update_attempts) {
+                    clearInterval(poll); btn.disabled = false;
+                    updateStatus(v.update_error ? '更新失败：' + v.update_error : '没有可安装的新版本', v.update_error ? 'bad' : 'muted');
+                    if (!v.update_error) { pendingVersion = ''; btn.textContent = '检查更新'; }
+                    return;
+                }
+            } catch (e) { /* restarting */ }
+            if (Date.now() > deadline) {
+                clearInterval(poll); btn.disabled = false;
+                updateStatus('没有完成更新，请查看 NbDNS 的日志', 'bad');
+            }
+        }, 2000);
+    } catch (e) { btn.disabled = false; updateStatus('无法开始更新', 'bad'); }
 }
 
 async function resetStats() {
     if (resetting) return;
-    if (!confirm('清空全部统计（累计、近 24 小时和所有排行）？')) return;
-    var btn = document.getElementById('reset-stats-btn');
+    if (!confirm('清空全部统计？近 24 小时的数据、累计数字和所有排行都会被删除，无法恢复。')) return;
+    var btn = byId('reset-stats-btn');
     try {
-        resetting = true; btn.disabled = true; btn.textContent = '重置中…';
+        resetting = true; btn.disabled = true;
         var r = await fetch('/api/stats/reset', { method: 'POST' });
         if (!r.ok) throw 0;
-        var d = await r.json();
-        if (d.success) await load();
-        else alert('失败: ' + (d.message || ''));
-    } catch (e) { alert('重置失败'); }
-    finally { resetting = false; btn.disabled = false; btn.textContent = '重置'; }
+        rendered = {};
+        await Promise.all([loadFast(), loadSlow()]);
+    } catch (e) { btn.textContent = '清空失败，点击重试'; }
+    finally { resetting = false; btn.disabled = false; }
 }
 
 document.addEventListener('DOMContentLoaded', function() {
     initTheme();
+    initHelp();
     initMoreButtons();
-    load(); loadVer(); start();
-    document.getElementById('theme-toggle-btn').addEventListener('click', toggleTheme);
-    document.getElementById('check-update-btn').addEventListener('click', checkUpdate);
-    document.getElementById('reset-stats-btn').addEventListener('click', resetStats);
-    document.getElementById('diagnose-form').addEventListener('submit', diagnose);
+    initRankingControls();
+    loadFast(); loadSlow(); loadVer(); start();
+    byId('theme-toggle-btn').addEventListener('click', toggleTheme);
+    byId('check-update-btn').addEventListener('click', checkOrInstallUpdate);
+    byId('reset-stats-btn').addEventListener('click', resetStats);
+    byId('diagnose-form').addEventListener('submit', function(event) { event.preventDefault(); runDiagnosis(); });
     document.addEventListener('visibilitychange', function() {
-        if (document.hidden) stop(); else { load(); start(); }
+        if (document.hidden) stop(); else { loadFast(); loadSlow(); start(); }
     });
 });
 
