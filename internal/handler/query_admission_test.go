@@ -61,7 +61,7 @@ func TestQueryAdmissionRejectsOverloadAndPreservesCacheHits(t *testing.T) {
 		if r.Rcode != dns.RcodeSuccess || r.Id != q.Id || len(r.Answer) != 1 || calls.Load() != 2 {
 			t.Errorf("cache unavailable during overload: %v", r)
 		}
-		if name == "stale.example." && r.Answer[0].Header().Ttl != 12 {
+		if name == "stale.example." && r.Answer[0].Header().Ttl != staleAnswerTTL {
 			t.Errorf("stale fallback TTL changed: %v", r)
 		}
 	}

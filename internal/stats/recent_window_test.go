@@ -206,3 +206,24 @@ func TestPrefetchCountPersistsAndResets(t *testing.T) {
 		t.Errorf("after reset = %+v / %+v", got.Queries, got.Recent)
 	}
 }
+
+func TestStaleAnswerCountPersistsAndResets(t *testing.T) {
+	start := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	s, _ := statsWithClock(start)
+	s.RecordStaleAnswer()
+	dir := t.TempDir()
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := statsWithClock(start.Add(time.Minute))
+	if err := loaded.Load(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.GetSnapshot(); got.Queries.Stale != 1 || got.Recent.Stale != 1 || got.Recent.Hours[23].Stale != 1 {
+		t.Fatalf("restored stale answers = %+v / %+v", got.Queries, got.Recent)
+	}
+	loaded.Reset()
+	if got := loaded.GetSnapshot(); got.Queries.Stale != 0 || got.Recent.Stale != 0 {
+		t.Errorf("after reset = %+v", got.Queries)
+	}
+}

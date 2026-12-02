@@ -35,6 +35,7 @@ type Handler struct {
 	logger                            logger.Logger
 	stats                             stats.StatsRecorder
 	maxCacheTTL                       time.Duration
+	staleClientTimeout                time.Duration // RFC 8767 client response timer
 
 	// Background prefetches (see maybePrefetch); Close waits for them so none
 	// writes to a closed cache.
@@ -100,16 +101,17 @@ func NewHandler(builtInCache bool,
 		}
 	}
 	return &Handler{
-		pendingQueries:   make(chan struct{}, model.DefaultMaxConcurrentQueries),
-		cacheNamespace:   upstreamCacheNamespace(upstreams),
-		commonUpstreams:  commonUpstreams,
-		specialUpstreams: specialUpstreams,
-		builtInCache:     c,
-		logger:           log,
-		stats:            statsRecorder,
-		maxCacheTTL:      model.DefaultCacheMaxTTL * time.Second,
-		prefetching:      make(map[string]bool),
-		failures:         make(map[string]cachedFailure),
+		pendingQueries:     make(chan struct{}, model.DefaultMaxConcurrentQueries),
+		cacheNamespace:     upstreamCacheNamespace(upstreams),
+		commonUpstreams:    commonUpstreams,
+		specialUpstreams:   specialUpstreams,
+		builtInCache:       c,
+		logger:             log,
+		stats:              statsRecorder,
+		maxCacheTTL:        model.DefaultCacheMaxTTL * time.Second,
+		staleClientTimeout: staleClientTimeout,
+		prefetching:        make(map[string]bool),
+		failures:           make(map[string]cachedFailure),
 	}
 }
 
@@ -524,37 +526,30 @@ func (h *Handler) resolveDnsMsg(req *dns.Msg, clientIP, domain string) *dns.Msg 
 	if failureKey == "" {
 		failureKey = namespacedDNSCacheKey(h.cacheNamespace, req)
 	}
-	var resp *dns.Msg
-	overloaded, failureCached := false, h.failureCached(failureKey)
-	if failureCached {
-		resp = new(dns.Msg).SetRcode(req, dns.RcodeServerFailure)
-	} else {
-		resp, overloaded = h.resolveCacheMiss(req, cacheKey)
+	var outcome upstreamOutcome
+	switch {
+	case h.failureCached(failureKey):
+		outcome = upstreamOutcome{new(dns.Msg).SetRcode(req, dns.RcodeServerFailure), stats.FailureReasonCachedFailure}
+	case staleUsable(req, respCache):
+		// RFC 8767: an expired answer exists, so a slow upstream must not keep
+		// the client waiting beyond the client timeout (see serve_stale.go).
+		var stale *dns.Msg
+		if outcome, stale = h.resolveWithStaleFallback(req, cacheKey, failureKey, respCache); stale != nil {
+			return stale
+		}
+	default:
+		resp, overloaded := h.resolveCacheMiss(req, cacheKey)
+		outcome = upstreamOutcome{resp, h.noteUpstreamOutcome(req, failureKey, resp, overloaded)}
 	}
+	resp := outcome.resp
 
-	if resp.Rcode != dns.RcodeServerFailure && !failureCached {
-		h.forgetFailure(failureKey)
-	}
 	if resp.Rcode == dns.RcodeServerFailure {
-		reason := stats.FailureReasonCachedFailure
-		if !failureCached {
-			reason = h.failureReason(req, overloaded)
-			// Overload and missing upstreams are local conditions, not upstream failures.
-			if !overloaded && reason != stats.FailureReasonNoUpstream {
-				h.rememberFailure(failureKey)
-			}
-		}
 		if h.stats != nil {
-			h.stats.RecordFailedQuery(clientIP, domain, reason)
+			h.stats.RecordFailedQuery(clientIP, domain, outcome.reason)
 		}
-		// 上游失败时使用任何可用缓存（即使过期）作为降级
-		if respCache != nil {
-			msg := replyUpdateTtl(req, respCache, 12)
-			if len(msg.Answer) > 0 && !req.CheckingDisabled && (req.IsEdns0() == nil || !req.IsEdns0().Do()) {
-				msg.AuthenticatedData = false
-				setResponseEDNS(req, msg)
-				return msg
-			}
+		// 上游失败时用过期缓存兜底（RFC 8767），DNSSEC 客户端除外。
+		if staleUsable(req, respCache) {
+			return h.staleReply(req, respCache)
 		}
 	}
 	restoreReplyMeta(req, resp)

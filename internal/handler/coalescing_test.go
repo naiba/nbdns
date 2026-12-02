@@ -277,7 +277,7 @@ func TestExpiredDNSCacheCoalescesRefreshAndPreservesFallback(t *testing.T) {
 				if len(resp.Answer) != 1 {
 					t.Fatalf("missing refreshed/fallback answer: %v", resp)
 				}
-				if fail && (resp.Answer[0].Header().Ttl != 12 || resp.AuthenticatedData) {
+				if fail && (resp.Answer[0].Header().Ttl != staleAnswerTTL || resp.AuthenticatedData) {
 					t.Fatalf("invalid stale fallback metadata: %v", resp)
 				}
 				if !fail && resp.Answer[0].Header().Ttl <= 12 {

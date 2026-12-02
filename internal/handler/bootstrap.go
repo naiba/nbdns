@@ -7,6 +7,7 @@ func (owner *Handler) NewBootstrapHandler(upstreams []*model.Upstream) *Handler 
 	h := NewHandler(false, upstreams, "", owner.logger, nil)
 	h.customRecords = owner.customRecords
 	h.maxCacheTTL = owner.maxCacheTTL
+	h.staleClientTimeout = owner.staleClientTimeout
 	// Upstream hostnames must be retried at once after a failure: a cached
 	// bootstrap failure would keep every new upstream connection failing.
 	h.failures = nil

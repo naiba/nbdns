@@ -74,7 +74,7 @@ func normalizeNegativeTTL(resp *dns.Msg) {
 }
 
 // cacheResponse stores a cacheable upstream answer and reports whether it did.
-// Expired entries stay one more hour as a fallback while upstreams fail.
+// Expired entries stay staleMaxAge longer for RFC 8767 stale answers.
 func (h *Handler) cacheResponse(req *dns.Msg, cacheKey string, resp *dns.Msg) bool {
 	if h.builtInCache == nil || !shouldCacheResponse(resp) || !validateResponse(req, resp, h.logger) {
 		return false
@@ -84,7 +84,7 @@ func (h *Handler) cacheResponse(req *dns.Msg, cacheKey string, resp *dns.Msg) bo
 		return false
 	}
 	cached := &cache.CachedMsg{Msg: resp.Copy(), Expires: time.Now().Add(ttl)}
-	if err := h.builtInCache.Set(cacheKey, cached, ttl+time.Hour); err != nil {
+	if err := h.builtInCache.Set(cacheKey, cached, ttl+staleMaxAge); err != nil {
 		h.logger.Printf("Failed to cache response: %v", err)
 		return false
 	}

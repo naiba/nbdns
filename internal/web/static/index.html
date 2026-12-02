@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark">
     <title>NbDNS</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌐</text></svg>">
-    <link rel="stylesheet" href="style.css?v=5.0.0">
+    <link rel="stylesheet" href="style.css?v=5.1.0">
 </head>
 <body>
     <nav>
@@ -31,7 +31,7 @@
                 <div><dt>命中 / 回源</dt><dd id="recent-cache">-</dd></div>
                 <div><dt>拦截</dt><dd id="recent-blocked">-</dd></div>
                 <div><dt>失败</dt><dd id="recent-failed">-</dd></div>
-                <div><dt title="缓存条目在 TTL 最后 10% 内被查询时，后台提前刷新">预取</dt><dd id="recent-prefetched">-</dd></div>
+                <div><dt title="预取：缓存条目在 TTL 最后 10% 内被查询时后台提前刷新。兜底：上游 1.8 秒未应答或失败时返回过期结果（RFC 8767）">预取 / 兜底</dt><dd id="recent-prefetched">-</dd></div>
             </dl>
             <div class="trend">
                 <svg id="trend-chart" class="trend-chart" viewBox="0 0 720 96" preserveAspectRatio="none" role="img" aria-label="近 24 小时每小时查询数"></svg>
@@ -49,6 +49,7 @@
                 <span>拦截 <b id="blocked-queries">-</b></span>
                 <span>失败 <b id="failed-queries">-</b></span>
                 <span>预取 <b id="prefetched-queries">-</b></span>
+                <span>兜底 <b id="stale-queries">-</b></span>
                 <span>DoH <b id="doh-queries">-</b></span>
                 <button id="reset-stats-btn" class="text-btn danger" title="清空全部统计">重置</button>
             </div>
@@ -200,6 +201,6 @@
         <span><a href="https://github.com/naiba/nbdns" target="_blank" rel="noopener">NbDNS</a> <a id="version-display" href="https://github.com/naiba/nbdns/releases" target="_blank" rel="noopener" title="发布说明">v0.0.0</a></span>
     </footer>
 
-    <script src="app.js?v=5.0.0"></script>
+    <script src="app.js?v=5.1.0"></script>
 </body>
 </html>

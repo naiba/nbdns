@@ -31,6 +31,7 @@ type queryHour struct {
 	failed      atomic.Uint64
 	blocked     atomic.Uint64
 	prefetched  atomic.Uint64
+	stale       atomic.Uint64
 }
 
 type queryWindow struct {
@@ -50,6 +51,7 @@ func (w *queryWindow) at(now time.Time) *queryHour {
 			slot.failed.Store(0)
 			slot.blocked.Store(0)
 			slot.prefetched.Store(0)
+			slot.stale.Store(0)
 			slot.hour.Store(hour)
 		}
 		w.rotate.Unlock()
@@ -74,6 +76,7 @@ type RecentHourJSON struct {
 	Failed      uint64    `json:"failed"`
 	Blocked     uint64    `json:"blocked"`
 	Prefetched  uint64    `json:"prefetched"`
+	Stale       uint64    `json:"stale"`
 }
 
 // RecentStats summarizes the last recentWindowHours hours, oldest hour first.
@@ -86,6 +89,7 @@ type RecentStats struct {
 	Failed      uint64           `json:"failed"`
 	Blocked     uint64           `json:"blocked"`
 	Prefetched  uint64           `json:"prefetched"` // Background refreshes of entries about to expire
+	Stale       uint64           `json:"stale"`      // Expired answers served while upstreams were slow or failing
 	HitRate     float64          `json:"hit_rate"`
 }
 
@@ -98,6 +102,7 @@ func (w *queryWindow) snapshot(now time.Time) RecentStats {
 		if slot.hour.Load() == hour {
 			entry.Queries, entry.CacheHits, entry.CacheMisses = slot.queries.Load(), slot.cacheHits.Load(), slot.cacheMisses.Load()
 			entry.Failed, entry.Blocked, entry.Prefetched = slot.failed.Load(), slot.blocked.Load(), slot.prefetched.Load()
+			entry.Stale = slot.stale.Load()
 		}
 		result.Hours = append(result.Hours, entry)
 		result.Queries += entry.Queries
@@ -106,6 +111,7 @@ func (w *queryWindow) snapshot(now time.Time) RecentStats {
 		result.Failed += entry.Failed
 		result.Blocked += entry.Blocked
 		result.Prefetched += entry.Prefetched
+		result.Stale += entry.Stale
 	}
 	result.HitRate = cacheHitRate(result.CacheHits, result.CacheMisses)
 	return result
@@ -120,6 +126,7 @@ type PersistentQueryHour struct {
 	Failed      uint64 `json:"failed"`
 	Blocked     uint64 `json:"blocked"`
 	Prefetched  uint64 `json:"prefetched,omitempty"`
+	Stale       uint64 `json:"stale,omitempty"`
 }
 
 func (w *queryWindow) persistent(now time.Time) []PersistentQueryHour {
@@ -132,7 +139,7 @@ func (w *queryWindow) persistent(now time.Time) []PersistentQueryHour {
 			continue
 		}
 		result = append(result, PersistentQueryHour{Hour: hour, Queries: slot.queries.Load(), CacheHits: slot.cacheHits.Load(),
-			CacheMisses: slot.cacheMisses.Load(), Failed: slot.failed.Load(), Blocked: slot.blocked.Load(), Prefetched: slot.prefetched.Load()})
+			CacheMisses: slot.cacheMisses.Load(), Failed: slot.failed.Load(), Blocked: slot.blocked.Load(), Prefetched: slot.prefetched.Load(), Stale: slot.stale.Load()})
 	}
 	return result
 }
@@ -150,6 +157,7 @@ func (w *queryWindow) restore(hours []PersistentQueryHour, now time.Time) {
 		slot.failed.Store(saved.Failed)
 		slot.blocked.Store(saved.Blocked)
 		slot.prefetched.Store(saved.Prefetched)
+		slot.stale.Store(saved.Stale)
 	}
 }
 

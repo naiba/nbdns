@@ -127,7 +127,7 @@ func TestCachedFailureStillServesStaleAnswers(t *testing.T) {
 	}
 	for range 3 {
 		resp := h.HandleDnsMsg(testQuery("stale.example."), "", "")
-		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 || resp.Answer[0].Header().Ttl != 12 {
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 || resp.Answer[0].Header().Ttl != staleAnswerTTL {
 			t.Fatalf("stale fallback = %+v", resp)
 		}
 	}

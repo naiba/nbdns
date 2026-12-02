@@ -37,6 +37,7 @@ type StatsRecorder interface {
 	RecordCacheHit()
 	RecordCacheMiss()
 	RecordPrefetch()
+	RecordStaleAnswer()
 	RecordFailedQuery(clientIP, domain, reason string)
 	RecordUpstreamQuery(address string, isError bool, latency time.Duration)
 	RetainUpstreams(addresses []string)
@@ -64,6 +65,7 @@ type Stats struct {
 	// 过滤器拦截数。此前只有过滤器自己记的“本次运行拦截”，重启归零，与其他累计数据口径不一致。
 	BlockedQueries atomic.Uint64
 	Prefetches     atomic.Uint64 // Background refreshes of cache entries about to expire
+	StaleAnswers   atomic.Uint64 // Expired answers served while upstreams were slow or failing (RFC 8767)
 
 	recent queryWindow // 近 24 小时按小时计数
 	now    func() time.Time
@@ -157,6 +159,12 @@ func (s *Stats) RecordCacheMiss() {
 func (s *Stats) RecordPrefetch() {
 	s.Prefetches.Add(1)
 	s.recent.at(s.now()).prefetched.Add(1)
+}
+
+// RecordStaleAnswer 记录一次上游过慢或失败时返回的过期应答（RFC 8767）。
+func (s *Stats) RecordStaleAnswer() {
+	s.StaleAnswers.Add(1)
+	s.recent.at(s.now()).stale.Add(1)
 }
 
 // Failure reasons recorded with RecordFailedQuery. Any other reason is the
@@ -273,6 +281,7 @@ func (s *Stats) Reset() {
 	s.FailedQueries.Store(0)
 	s.BlockedQueries.Store(0)
 	s.Prefetches.Store(0)
+	s.StaleAnswers.Store(0)
 	s.recent.reset()
 
 	// 重置上游服务器统计
@@ -312,6 +321,7 @@ type QueryStats struct {
 	Failed      uint64  `json:"failed"`       // 失败查询数
 	Blocked     uint64  `json:"blocked"`      // 过滤器拦截数
 	Prefetched  uint64  `json:"prefetched"`   // 到期前后台刷新次数
+	Stale       uint64  `json:"stale"`        // 过期兜底应答次数
 	HitRate     float64 `json:"hit_rate"`     // 缓存命中率
 }
 
@@ -410,6 +420,7 @@ func (s *Stats) GetSnapshot() StatsSnapshot {
 		Failed:      failed,
 		Blocked:     s.BlockedQueries.Load(),
 		Prefetched:  s.Prefetches.Load(),
+		Stale:       s.StaleAnswers.Load(),
 		HitRate:     hitRate,
 	}
 
@@ -642,6 +653,7 @@ type PersistentStats struct {
 	FailedQueries           uint64                         `json:"failed_queries"`
 	BlockedQueries          uint64                         `json:"blocked_queries,omitempty"`
 	Prefetches              uint64                         `json:"prefetches,omitempty"`
+	StaleAnswers            uint64                         `json:"stale_answers,omitempty"`
 	Recent                  []PersistentQueryHour          `json:"recent,omitempty"`
 	Upstreams               map[string]*PersistentUpstream `json:"upstreams"`
 	TopClients              []PersistentTopNItem           `json:"top_clients"`
@@ -858,6 +870,7 @@ func (s *Stats) marshalPersistent() ([]byte, error) {
 		FailedQueries:           s.FailedQueries.Load(),
 		BlockedQueries:          s.BlockedQueries.Load(),
 		Prefetches:              s.Prefetches.Load(),
+		StaleAnswers:            s.StaleAnswers.Load(),
 		Recent:                  s.recent.persistent(now),
 		Upstreams:               make(map[string]*PersistentUpstream),
 		TopClients:              make([]PersistentTopNItem, 0),
@@ -948,6 +961,7 @@ func (s *Stats) Load(dataPath string) error {
 	s.FailedQueries.Store(persistent.FailedQueries)
 	s.BlockedQueries.Store(persistent.BlockedQueries)
 	s.Prefetches.Store(persistent.Prefetches)
+	s.StaleAnswers.Store(persistent.StaleAnswers)
 	s.recent.restore(persistent.Recent, s.now())
 	s.restoreECSBlackholeLocked(persistent.ECSBlackhole)
 

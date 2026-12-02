@@ -123,6 +123,7 @@ function updateLifetime(q) {
     setText('blocked-queries', fmt(q.blocked));
     setText('failed-queries', fmt(q.failed));
     setText('prefetched-queries', fmt(q.prefetched));
+    setText('stale-queries', fmt(q.stale));
     setText('doh-queries', fmt(q.doh));
 }
 
@@ -133,7 +134,7 @@ function updateRecent(r) {
     setText('recent-hit-rate', pct(r.hit_rate));
     setText('recent-cache', fmt(r.cache_hits) + ' / ' + fmt(r.cache_misses));
     setText('recent-blocked', fmt(r.blocked));
-    setText('recent-prefetched', fmt(r.prefetched));
+    setText('recent-prefetched', fmt(r.prefetched) + ' / ' + fmt(r.stale));
     var failed = document.getElementById('recent-failed');
     failed.replaceChildren(document.createTextNode(fmt(r.failed) + ' '), el('span', 'muted', pct(ratio(r.failed, r.queries))));
     failed.classList.toggle('bad', (r.failed || 0) > 0);
@@ -163,7 +164,7 @@ function drawTrend(hours) {
         var start = new Date(h.start);
         title.textContent = start.toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) +
             '\n查询 ' + fmt(h.queries) + '，命中 ' + fmt(h.cache_hits) + '，回源 ' + fmt(h.cache_misses) +
-            '\n拦截 ' + fmt(h.blocked) + '，失败 ' + fmt(h.failed) + '，预取 ' + fmt(h.prefetched);
+            '\n拦截 ' + fmt(h.blocked) + '，失败 ' + fmt(h.failed) + '，预取 ' + fmt(h.prefetched) + '，兜底 ' + fmt(h.stale);
         group.appendChild(title);
         // Hover target spans the whole slot so empty hours still show their tooltip.
         group.appendChild(svgRect(i * slot, 0, slot, height, 'trend-hit'));
