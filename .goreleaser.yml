@@ -1,0 +1,83 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy -v
+builds:
+  - env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - arm
+      - arm64
+      - 386
+      - amd64
+      - mips
+      - mipsle
+      - s390x
+      - riscv64
+    gomips:
+      - softfloat
+    ignore:
+      - goos: windows
+        goarch: arm
+      - goos: windows
+        goarch: arm64
+    main: .
+    binary: nbdns
+universal_binaries:
+  - name_template: "nbdns"
+    replace: false
+checksum:
+  # One <archive>.sha256 per archive: self-update verifies the downloaded
+  # archive against it (internal/updater) and refuses releases without it.
+  split: true
+snapshot:
+  version_template: "{{ .Version }}-SNAPSHOT-{{ .ShortCommit }}"
+archives:
+  - name_template: "nbdns_{{ .Os }}_{{ .Arch }}"
+    formats: ["zip"]
+    files:
+      - LICENSE
+      - README.md
+      - README_zh.md
+      # Glob: listing release notes one by one left every note after v2.0.5 out.
+      - doc/*.md
+      - data
+dockers_v2:
+  - images:
+      - "ghcr.io/naiba/{{ .ProjectName }}"
+    tags:
+      - "{{ .Version }}"
+      - latest
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    extra_files:
+      - README.md
+    labels:
+      "org.opencontainers.image.created": "{{.Date}}"
+      "org.opencontainers.image.title": "{{.ProjectName}}"
+      "org.opencontainers.image.revision": "{{.FullCommit}}"
+      "org.opencontainers.image.version": "{{.Version}}"
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore"
+      - Merge pull request
+      - Merge branch
+      - go mod tidy
+
+release:
+  header: |
+    ## {{ .Tag }} — Documentation update
+
+    Documentation and examples now describe features in neutral technical terms. Runtime behavior is unchanged. No configuration migration is required from v2.0.x. v1 configurations remain incompatible with v2. Existing installations may automatically install this release and restart.
