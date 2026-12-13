@@ -329,3 +329,35 @@ func TestECSCacheNamespaceSeparatesPolicies(t *testing.T) {
 		t.Fatalf("old policy cache reused: %d requests", requests.Load())
 	}
 }
+
+func TestBlockedResponseCarriesSOAForNegativeCaching(t *testing.T) {
+	f := filter.New()
+	if _, err := f.Load(strings.NewReader("||ads.example^\n")); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(false, nil, "", logger.New(false), nil)
+	h.SetFilter(f)
+	resp := h.HandleDnsMsg(testQuery("x.ads.example."), "", "")
+	if resp.Rcode != dns.RcodeNameError || len(resp.Answer) != 0 {
+		t.Fatalf("blocked response: %+v", resp)
+	}
+	if len(resp.Ns) != 1 {
+		t.Fatalf("authority section = %v, want one SOA", resp.Ns)
+	}
+	soa, ok := resp.Ns[0].(*dns.SOA)
+	if !ok {
+		t.Fatalf("authority record = %T, want *dns.SOA", resp.Ns[0])
+	}
+	if soa.Hdr.Name != "x.ads.example." || soa.Hdr.Class != dns.ClassINET || soa.Hdr.Rrtype != dns.TypeSOA {
+		t.Errorf("SOA header = %+v", soa.Hdr)
+	}
+	if soa.Hdr.Ttl != blockedNegativeCacheTTL || soa.Minttl != blockedNegativeCacheTTL {
+		t.Errorf("SOA ttl=%d minttl=%d, want %d", soa.Hdr.Ttl, soa.Minttl, blockedNegativeCacheTTL)
+	}
+	if soa.Ns != blockedSOAMasterName || soa.Mbox != blockedSOAMailbox {
+		t.Errorf("SOA ns=%q mbox=%q", soa.Ns, soa.Mbox)
+	}
+	if _, err := resp.Pack(); err != nil {
+		t.Errorf("blocked response does not pack: %v", err)
+	}
+}

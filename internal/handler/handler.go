@@ -489,6 +489,9 @@ func (h *Handler) resolveDnsMsg(req *dns.Msg, clientIP, domain string) *dns.Msg 
 		}
 		resp := new(dns.Msg).SetRcode(req, dns.RcodeNameError)
 		resp.RecursionAvailable = true
+		// 不带 SOA 的 NXDOMAIN 按 RFC 2308 不能被负缓存，前面的 dnsmasq 会把
+		// 客户端每次重试都转发过来（SDK 上报被拦后会持续重试）。必须保留 SOA。
+		resp.Ns = []dns.RR{blockedSOA(req.Question[0].Name)}
 		setResponseEDNS(req, resp)
 		return resp
 	}
