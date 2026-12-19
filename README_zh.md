@@ -47,7 +47,7 @@ Windows 上的 [dig](https://help.dyn.com/how-to-use-binds-dig-tool/) 工具
   ],
   "upstreams": [
     {"address": "tcp-tls://dns.example:853", "proxy_enabled": true},
-    {"address": "https://user:pass@doh.example.com/dns-query", "match": ["internal.example", ".internal.example"], "ecs": ""}
+    {"address": "https://user:pass@doh.example.com/dns-query", "match": ["internal.example", ".internal.example"], "priority": 10, "ecs": ""}
   ],
   "doh_server": {
     "username": "admin",
@@ -87,7 +87,8 @@ Windows 上的 [dig](https://help.dyn.com/how-to-use-binds-dig-tool/) 工具
 **上游 DNS 配置：**
 - `ecs`: 上游 ECS CIDR；省略或 `null` 继承全局，`""` 禁用，其他 CIDR 覆盖全局。
 - `proxy_enabled`: 通过 SOCKS5 代理连接
-- `match`: 仅匹配特定域名后缀
+- `priority`: 0–65535 的整数，默认 0，数值越大优先级越高。
+- `match`: 按域名或后缀匹配，不区分大小写。
 - `match_lists`: 域名列表订阅（HTTPS）或 `data/` 下的文件，与 `match` 合并生效
 
 **域名匹配规则：**
@@ -111,7 +112,7 @@ Bootstrap 和普通 DNS 查询共用 `custom_records`，覆盖优先于缓存和
 
 ### 查询与 ECS
 
-所有匹配上游并发查询，采用第一个完整、请求匹配的 NOERROR 或 NXDOMAIN 应答；网络错误、截断响应、SERVFAIL 和 REFUSED 不会抢先胜出，全部失败时返回 SERVFAIL。不合并不同上游的答案，不进行 IP 国家判断，不需要 IP 网段文件，也没有查询模式。
+同一组中仅向优先级最高的上游并发查询，采用第一个完整、请求匹配的 NOERROR 或 NXDOMAIN 应答；网络错误、截断响应、SERVFAIL 和 REFUSED 不会抢先胜出，全部失败时返回 SERVFAIL。不合并不同上游的答案，不进行 IP 国家判断，不需要 IP 网段文件，也没有查询模式。
 
 全局 `ecs` 为 IPv4/IPv6 CIDR，省略或空字符串表示不发送 ECS。上游 `ecs` 可以继承、覆盖或显式禁用；bootstrap 使用相同继承规则，示例显式禁用以避免不必要的位置提示。主机位会归零，例如 `198.51.100.123/24` 实际发送 `198.51.100.0/24`。客户端自行携带的 ECS 总会删除，只发送管理员配置的值；其他 EDNS 选项与 DO 标记保留。解析策略改变后使用独立的缓存命名空间。
 
@@ -119,7 +120,9 @@ Bootstrap 和普通 DNS 查询共用 `custom_records`，覆盖优先于缓存和
 
 `198.51.100.0/24` 是文档示例网段，并非自动检测的用户位置。ECS 向解析器及支持它的权威服务披露网段提示，不保证最近 CDN；配置上游必须支持 ECS，否则竞速胜出的答案可能未按指定位置调度。优先使用可信 DoH/DoT，必要时启用 SOCKS；加密不等于解析器内容可信。仅添加可信上游，因为最快的 NXDOMAIN 也会被采用。
 
-`match` 或 `match_lists` 命中时仅查询所有命中的专用上游，否则查询两者都未配置的默认上游。默认上游不要设置 `match: ["."]`，否则会与其他专用上游共同竞速。
+先选组，再比较 `priority`。`match` 或 `match_lists` 命中时只考虑命中的专用上游，否则只考虑两者都未配置的默认上游。组内仅最高优先级的上游参与竞速，失败不降级，诊断也遵循此规则。省略优先级时同组全部竞速。`match: ["."]` 是匹配所有域名的专用规则，不是默认上游。
+
+例如，给 `pay.example.com` 配置 `"priority": 10, "ecs": ""`，即使它也命中优先级为 0 的 `.example.com` 或订阅列表，后者也不会收到查询。需要保证首次启动就生效的例外请使用 `match`，不要依赖尚未下载的订阅。
 
 `match_lists` 用于按大型域名列表分流，无需手写规则，例如把订阅的域名列表交给专用 DoH 上游：
 

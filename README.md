@@ -47,7 +47,7 @@ Complete configuration JSON Schema: [data/config.schema.json](data/config.schema
   ],
   "upstreams": [
     {"address": "tcp-tls://dns.example:853", "proxy_enabled": true},
-    {"address": "https://user:pass@doh.example.com/dns-query", "match": ["internal.example", ".internal.example"], "ecs": ""}
+    {"address": "https://user:pass@doh.example.com/dns-query", "match": ["internal.example", ".internal.example"], "priority": 10, "ecs": ""}
   ],
   "doh_server": {
     "username": "admin",
@@ -87,7 +87,8 @@ Complete configuration JSON Schema: [data/config.schema.json](data/config.schema
 **Upstream DNS options:**
 - `ecs`: Upstream ECS CIDR; omitted or `null` inherits the global setting, `""` disables ECS, and a CIDR overrides it.
 - `proxy_enabled`: Connect through SOCKS5 proxy
-- `match`: Only match specific domain suffixes
+- `priority`: Integer from 0 to 65535, default 0. Higher values win.
+- `match`: Match domain names or suffixes, ignoring case.
 - `match_lists`: Domain list subscriptions (HTTPS) or files under `data/`, combined with `match`
 
 **Domain matching rules:**
@@ -111,7 +112,7 @@ Keep `tcp-tls://dns.example:853` or `https://dns.google/dns-query` as the upstre
 
 ### Queries and ECS
 
-All matched upstreams race; the first complete, question-matching NOERROR or NXDOMAIN response wins. Network errors, truncated replies, SERVFAIL and REFUSED cannot win. If all fail, return SERVFAIL. Answers are never merged. There is no IP-country filtering, IP database requirement, or strategy setting.
+Only the highest-priority upstreams in the selected group race; the first complete, question-matching NOERROR or NXDOMAIN response wins. Network errors, truncated replies, SERVFAIL and REFUSED cannot win. If all fail, return SERVFAIL. Answers are never merged. There is no IP-country filtering, IP database requirement, or strategy setting.
 
 Global `ecs` accepts an IPv4/IPv6 CIDR; omitted or empty means no ECS. Upstream overrides also apply to bootstrap servers; the example explicitly disables bootstrap ECS. Host bits are masked (e.g. `198.51.100.123/24` becomes `198.51.100.0/24`). Client-supplied ECS is always stripped; only administrator-configured ECS is sent, preserving other EDNS options and DO. Changed resolution policies use separate cache namespaces.
 
@@ -119,7 +120,9 @@ Some services geo-block by ECS: an ECS from a blocked region is answered with an
 
 `198.51.100.0/24` is a documentation example, not automatic client location detection. ECS discloses a network hint to resolvers and participating authoritative services and does not guarantee the nearest CDN. All racing resolvers should support ECS; otherwise the winning answer may ignore the location hint. Prefer trusted DoH/DoT, optionally through SOCKS. Encryption does not establish resolver trust; even the fastest NXDOMAIN wins.
 
-If `match` rules or `match_lists` match, only the matching dedicated upstreams race; otherwise upstreams without either are used. Do not put `match: ["."]` on default upstreams, as they would also race with dedicated ones.
+Select the group before comparing `priority`. If any `match` or `match_lists` rule matches, consider only the matching dedicated upstreams. Otherwise consider only defaults (neither option set). Within that group, query only the highest priority, racing ties. Failure never triggers a lower tier. Diagnostics follow the same rule. With priorities omitted, all members of the group race. `match: ["."]` is a dedicated catch-all, not a default.
+
+For example, assign `"priority": 10, "ecs": ""` to an upstream matching `pay.example.com`. A priority-0 upstream matching `.example.com` or a list containing that name will never receive the query. Use inline `match` for exceptions that must apply before the first subscription download.
 
 `match_lists` routes large domain lists without listing them by hand, e.g. a subscribed list sent to a dedicated DoH upstream:
 

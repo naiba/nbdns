@@ -266,6 +266,13 @@
           ],
           "description": "省略或 null 继承全局 ecs；空字符串禁用；CIDR 覆盖全局。"
         },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0,
+          "description": "先选命中的专用上游，无命中才选默认上游。只查询所选组中优先级最高（数值最大）的上游，同级竞速，失败不降级。"
+        },
         "match": {
           "type": "array",
           "items": {

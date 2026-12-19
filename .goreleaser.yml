@@ -78,6 +78,6 @@ changelog:
 
 release:
   header: |
-    ## {{ .Tag }} — Documentation update
+    ## {{ .Tag }} — Upstream priority
 
-    Documentation and examples now describe features in neutral technical terms. Runtime behavior is unchanged. No configuration migration is required from v2.0.x. v1 configurations remain incompatible with v2. Existing installations may automatically install this release and restart.
+    Use `priority` (0–65535, default 0) to isolate overlapping DNS routes. Only the highest priority in the matching group is queried; ties race and failures never fall through to a lower tier. Inline domain matches now ignore case. No v2 configuration migration is required. Existing installations may automatically install this release and restart.

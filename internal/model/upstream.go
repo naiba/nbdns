@@ -26,6 +26,7 @@ type Upstream struct {
 	ECS          *string  `json:"ecs,omitempty"`
 	ProxyEnabled bool     `json:"proxy_enabled,omitempty"`
 	Address      string   `json:"address,omitempty"`
+	Priority     uint16   `json:"priority,omitempty"`
 	Match        []string `json:"match,omitempty"`
 	MatchLists   []string `json:"match_lists,omitempty"` // Domain list subscriptions or files, like filter_lists
 

@@ -17,15 +17,18 @@ func ParseRules(rulesRaw []string) [][]string {
 }
 
 func HasMatchedRule(rules [][]string, domain string) bool {
-	var hasMatch bool
+	if len(rules) == 0 {
+		return false
+	}
+	// DNS case randomization must not bypass a dedicated routing policy.
+	domainSplited := strings.Split(domain, ".")
 OUTER:
 	for _, m := range rules {
-		domainSplited := strings.Split(domain, ".")
 		i := len(m) - 1
 		j := len(domainSplited) - 1
 		// 从根域名开始匹配
 		for i >= 0 && j >= 0 {
-			if m[i] != domainSplited[j] && m[i] != "" {
+			if m[i] != "" && !strings.EqualFold(m[i], domainSplited[j]) {
 				continue OUTER
 			}
 			i--
@@ -35,11 +38,9 @@ OUTER:
 		if j != -1 && i == -1 && m[0] != "" {
 			continue OUTER
 		}
-		hasMatch = i == -1
-		// 如果匹配到了，就不用再匹配了
-		if hasMatch {
-			break
+		if i == -1 {
+			return true
 		}
 	}
-	return hasMatch
+	return false
 }

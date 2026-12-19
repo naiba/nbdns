@@ -90,11 +90,8 @@ func (h *Handler) Diagnose(ctx context.Context, name string, qtype uint16) (Diag
 	}
 
 	upstreams := h.matchedUpstreams(req)
-	for _, up := range h.specialUpstreams {
-		if up.IsMatch(fqdn) {
-			result.Route = DiagnosisRouteDedicated
-			break
-		}
+	if len(upstreams) > 0 && upstreams[0].HasMatchRules() {
+		result.Route = DiagnosisRouteDedicated
 	}
 	ctx, cancel := context.WithTimeout(ctx, diagnosisTimeout)
 	defer cancel()

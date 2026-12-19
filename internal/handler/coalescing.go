@@ -18,8 +18,8 @@ func (h *Handler) SetMaxConcurrentQueries(limit int) error {
 
 // dnsFlightKey ignores transaction IDs and wire compression, but retains all
 // query fields. The cache key alone is insufficient: RD and EDNS options can
-// change upstream responses. Keep question case because upstream routing rules
-// currently match case-sensitively, even though DNS names are case-insensitive.
+// change upstream responses. Preserve question case on the wire even though
+// DNS routing compares names case-insensitively.
 func dnsFlightKey(req *dns.Msg) (string, error) {
 	query := *req
 	query.Id = 0

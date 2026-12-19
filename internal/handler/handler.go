@@ -97,7 +97,7 @@ func NewHandler(builtInCache bool,
 		if upstreams[i].HasMatchRules() {
 			specialUpstreams = append(specialUpstreams, upstreams[i])
 		} else {
-			commonUpstreams = append(commonUpstreams, upstreams[i])
+			commonUpstreams = appendHighestPriority(commonUpstreams, upstreams[i])
 		}
 	}
 	return &Handler{
@@ -115,15 +115,29 @@ func NewHandler(builtInCache bool,
 	}
 }
 
+// Select before sending anything: racing a lower tier can disclose ECS even
+// when its answer loses. The slice belongs to the caller, never the config.
+func appendHighestPriority(selected []*model.Upstream, up *model.Upstream) []*model.Upstream {
+	if len(selected) > 0 {
+		switch {
+		case up.Priority < selected[0].Priority:
+			return selected
+		case up.Priority > selected[0].Priority:
+			selected = selected[:0]
+		}
+	}
+	return append(selected, up)
+}
+
 func (h *Handler) matchedUpstreams(req *dns.Msg) []*model.Upstream {
 	if len(req.Question) == 0 {
 		return h.commonUpstreams
 	}
 	q := req.Question[0]
 	var matchedUpstreams []*model.Upstream
-	for i := 0; i < len(h.specialUpstreams); i++ {
-		if h.specialUpstreams[i].IsMatch(q.Name) {
-			matchedUpstreams = append(matchedUpstreams, h.specialUpstreams[i])
+	for _, up := range h.specialUpstreams {
+		if up.IsMatch(q.Name) {
+			matchedUpstreams = appendHighestPriority(matchedUpstreams, up)
 		}
 	}
 	if len(matchedUpstreams) > 0 {
@@ -259,6 +273,7 @@ func upstreamCacheNamespace(upstreams []*model.Upstream) string {
 		Match   []string
 		// omitempty keeps existing namespaces for upstreams without lists.
 		MatchLists []string `json:",omitempty"`
+		Priority   uint16   `json:",omitempty"`
 		ECS        string
 		// Pre-repair caches may hold ECS blackholes (e.g. 169.254.0.2),
 		// so the repairing policy gets a fresh namespace. omitempty keeps the old
@@ -267,7 +282,11 @@ func upstreamCacheNamespace(upstreams []*model.Upstream) string {
 	}
 	policies := make([]policy, 0, len(upstreams))
 	for _, up := range upstreams {
-		policies = append(policies, policy{up.Address, up.ProxyEnabled, up.Match, up.MatchLists, up.EffectiveECS(), up.EffectiveECS() != "" && up.ECSBlackholeFallbackEnabled()})
+		policies = append(policies, policy{
+			Address: up.Address, Socks: up.ProxyEnabled, Match: up.Match, MatchLists: up.MatchLists,
+			Priority: up.Priority, ECS: up.EffectiveECS(),
+			ECSBlackholeRepair: up.EffectiveECS() != "" && up.ECSBlackholeFallbackEnabled(),
+		})
 	}
 	encoded, _ := json.Marshal(policies)
 	// Cache namespaces isolate answers produced by different ECS and upstream policies.
