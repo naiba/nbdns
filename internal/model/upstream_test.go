@@ -220,7 +220,14 @@ func TestTCPUpstreamColdBurstUsesConfiguredCapacity(t *testing.T) {
 	up.Init(&Config{Timeout: 3, MaxActiveConnections: 64, MaxIdleConnections: 64}, logger.New(false))
 	arrived := make(chan struct{}, 64)
 	release := make(chan struct{})
-	up.InitConnectionPool(func(string) (net.IP, error) { arrived <- struct{}{}; <-release; return net.IPv4(127, 0, 0, 1), nil })
+	up.InitConnectionPool(func(_ string, qtype uint16) ([]net.IP, error) {
+		if qtype == dns.TypeAAAA {
+			return nil, nil
+		}
+		arrived <- struct{}{}
+		<-release
+		return []net.IP{net.IPv4(127, 0, 0, 1)}, nil
+	})
 	results := make(chan error, 64)
 	for i := 0; i < 64; i++ {
 		go func() {

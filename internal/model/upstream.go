@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
+	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -15,7 +18,6 @@ import (
 	"github.com/miekg/dns"
 	"github.com/pkg/errors"
 	"go.uber.org/atomic"
-	"net/netip"
 
 	"github.com/naiba/nbdns/pkg/doh"
 	"github.com/naiba/nbdns/pkg/logger"
@@ -33,38 +35,63 @@ type Upstream struct {
 	protocol, hostAndPort, host, port string
 	config                            *Config
 	ecsPrefix                         netip.Prefix
+	hasCustomHost                     bool
 	matchSplited                      [][]string
 	matchSets                         atomic.Pointer[[]DomainSet] // Loaded match_lists
 
 	pool      net2.ConnectionPool
 	dohClient *doh.Client
-	bootstrap func(host string) (net.IP, error)
+	bootstrap BootstrapLookup
 	logger    logger.Logger
 
 	count *atomic.Int64
 }
 
-func (up *Upstream) Init(config *Config, log logger.Logger) {
+func (up *Upstream) Init(config *Config, log logger.Logger) error {
 	var ok bool
 	up.protocol, up.hostAndPort, ok = strings.Cut(up.Address, "://")
-	if ok && up.protocol != "https" {
+	if ok && (up.protocol == "https" || up.protocol == "http") {
+		u, err := url.Parse(up.Address)
+		ok = err == nil && u.Hostname() != ""
+		if ok {
+			up.host, up.port = u.Hostname(), u.Port()
+			up.hostAndPort = u.Host
+		}
+	} else if ok {
 		var err error
 		up.host, up.port, err = net.SplitHostPort(up.hostAndPort)
 		ok = err == nil
 	}
-	if !ok {
-		panic("上游地址格式(protocol://host:port)有误：" + up.Address)
+	if strings.HasPrefix(up.hostAndPort, "[") || strings.Contains(up.host, ":") {
+		addr, err := netip.ParseAddr(up.host)
+		ok = ok && strings.HasPrefix(up.hostAndPort, "[") && err == nil && addr.Is6()
+	}
+	if up.port != "" || (up.protocol != "http" && up.protocol != "https") {
+		port, err := strconv.ParseUint(up.port, 10, 16)
+		ok = ok && err == nil && port != 0
+	}
+	if !ok || up.host == "" {
+		return errors.New("上游地址格式有误，IPv6 地址和端口应写为 [地址]:端口")
 	}
 
 	if up.count != nil {
 		panic("Upstream 已经初始化过了：" + up.Address)
 	}
 
+	if up.protocol == "udp" && net.ParseIP(up.host) == nil {
+		for _, r := range config.CustomRecords {
+			if strings.EqualFold(dns.Fqdn(up.host), dns.Fqdn(r.Name)) {
+				up.hasCustomHost = true
+				break
+			}
+		}
+	}
 	up.matchSplited = utils.ParseRules(up.Match)
 	up.count = atomic.NewInt64(0)
 	up.config = config
 	up.ecsPrefix, _ = parseECS(up.EffectiveECS())
 	up.logger = log
+	return nil
 }
 
 // SetLogger 更新 upstream 的 logger 实例
@@ -134,70 +161,43 @@ func (up *Upstream) dialUpstreamContext(ctx context.Context, network, address st
 	}
 	up.logger.Printf("connecting to %s://%s", network, address)
 
-	host, port, err := net.SplitHostPort(address)
+	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-
-	if up.bootstrap != nil && net.ParseIP(host) == nil {
-		ip, err := up.bootstrap(host)
-		if err != nil {
-			// A failed lookup must not turn into a connection to 0.0.0.0,
-			// which can reach a local service instead of the intended upstream.
-			return nil, errors.Wrap(err, "bootstrap")
-		}
-		address = net.JoinHostPort(ip.String(), port)
-	}
-
+	dialer := &net.Dialer{Timeout: time.Second * time.Duration(up.config.Timeout)}
+	dial := dialer.DialContext
 	if up.ProxyEnabled {
-		_, d, err := up.config.GetDialerContext(&net.Dialer{
-			Timeout: time.Second * time.Duration(up.config.Timeout),
-		})
+		_, proxy, err := up.config.GetDialerContext(dialer)
 		if err != nil {
 			return nil, err
 		}
-		switch network {
-		case "tcp":
-			return d.DialContext(ctx, network, address)
-		case "tcp-tls":
-			conn, err := d.DialContext(ctx, "tcp", address)
-			if err != nil {
-				return nil, err
-			}
-			secure := tls.Client(conn, &tls.Config{ServerName: host})
-			if err := secure.HandshakeContext(ctx); err != nil {
-				_ = conn.Close()
-				return nil, err
-			}
-			return secure, nil
-		}
-	} else {
-		var d net.Dialer
-		d.Timeout = time.Second * time.Duration(up.config.Timeout)
-		switch network {
-		case "tcp":
-			return d.DialContext(ctx, network, address)
-		case "tcp-tls":
-			return (&tls.Dialer{NetDialer: &d, Config: &tls.Config{ServerName: host}}).DialContext(ctx, "tcp", address)
-		}
+		dial = proxy.DialContext
 	}
-
-	panic("wrong protocol: " + network)
+	return tryUpstream(ctx, up.bootstrap, address, func(ctx context.Context, target string) (net.Conn, error) {
+		conn, err := dial(ctx, "tcp", target)
+		if err != nil || network != "tcp-tls" {
+			return conn, err
+		}
+		secure := tls.Client(conn, &tls.Config{ServerName: host})
+		if err := secure.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return secure, nil
+	}, func(conn net.Conn) { _ = conn.Close() })
 }
 
-func (up *Upstream) InitConnectionPool(bootstrap func(host string) (net.IP, error)) {
+func (up *Upstream) InitConnectionPool(bootstrap BootstrapLookup) {
 	up.bootstrap = bootstrap
 
 	if strings.Contains(up.protocol, "http") {
 		ops := []doh.ClientOption{
 			doh.WithServer(up.Address),
-			doh.WithBootstrap(bootstrap),
+			doh.WithDialContext(up.dialUpstreamContext),
 			doh.WithTimeout(time.Second * time.Duration(up.config.Timeout)),
 			doh.WithLogger(up.logger),
 			doh.WithConnectionLimits(up.config.MaxActiveConnections, up.config.MaxIdleConnections),
-		}
-		if up.ProxyEnabled {
-			ops = append(ops, doh.WithSocksProxy(up.config.GetDialerContext))
 		}
 		up.dohClient = doh.NewClient(ops...)
 	}
@@ -308,16 +308,37 @@ func (up *Upstream) exchangeTransport(ctx context.Context, req *dns.Msg) (*dns.M
 	case "https", "http":
 		resp, duration, err = up.dohClient.ExchangeContext(ctx, req)
 	case "udp":
-		client := new(dns.Client)
-		client.Timeout = time.Second * time.Duration(up.config.Timeout)
-		resp, duration, err = exchangeDNSContext(ctx, client, req, up.hostAndPort)
-		if err == nil && resp != nil && resp.Truncated {
-			// RFC 7766: retry a truncated UDP response over TCP.
-			tcpClient := &dns.Client{Net: "tcp", Timeout: client.Timeout}
-			var tcpRTT time.Duration
-			resp, tcpRTT, err = exchangeDNSContext(ctx, tcpClient, req, up.hostAndPort)
-			duration += tcpRTT
+		// A literal avoids extra goroutines and queries entirely. Keep system
+		// resolution for UDP hostnames when no bootstrap policy was configured.
+		resolver := up.bootstrap
+		if len(up.config.Bootstrap) == 0 && !up.hasCustomHost && net.ParseIP(up.host) == nil {
+			resolver = func(host string, qtype uint16) ([]net.IP, error) {
+				network := "ip4"
+				if qtype == dns.TypeAAAA {
+					network = "ip6"
+				}
+				return net.DefaultResolver.LookupIP(ctx, network, host)
+			}
 		}
+		parallel := resolver != nil && net.ParseIP(up.host) == nil
+		if parallel {
+			req = req.Copy()
+		}
+		start := time.Now()
+		resp, err = tryUpstream(ctx, resolver, up.hostAndPort, func(ctx context.Context, address string) (*dns.Msg, error) {
+			query := req
+			if parallel {
+				query = req.Copy()
+			}
+			client := &dns.Client{Timeout: time.Second * time.Duration(up.config.Timeout)}
+			answer, _, err := exchangeDNSContext(ctx, client, query, address)
+			if err == nil && answer != nil && answer.Truncated {
+				client.Net = "tcp"
+				answer, _, err = exchangeDNSContext(ctx, client, query, address)
+			}
+			return answer, err
+		}, nil)
+		duration = time.Since(start)
 	case "tcp", "tcp-tls":
 		conn, errGetConn := up.pool.Get(up.protocol, up.hostAndPort)
 		if errGetConn != nil {

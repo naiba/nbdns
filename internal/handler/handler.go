@@ -29,7 +29,7 @@ type Handler struct {
 	cacheNamespace                    string
 	commonUpstreams, specialUpstreams []*model.Upstream
 	builtInCache                      cache.Cache
-	borrowedCache                     bool
+	cacheOwner                        *Handler
 	customRecords                     map[string][]dns.RR
 	filter                            filter.Matcher
 	logger                            logger.Logger
@@ -144,37 +144,6 @@ func (h *Handler) matchedUpstreams(req *dns.Msg) []*model.Upstream {
 		return matchedUpstreams
 	}
 	return h.commonUpstreams
-}
-
-func (h *Handler) LookupIP(host string) (ip net.IP, err error) {
-	if ip = net.ParseIP(host); ip != nil {
-		return ip, nil
-	}
-	if !strings.HasSuffix(host, ".") {
-		host += "."
-	}
-	m := new(dns.Msg)
-	m.Id = dns.Id()
-	m.RecursionDesired = true
-	m.Question = make([]dns.Question, 1)
-	m.Question[0] = dns.Question{Name: host, Qtype: dns.TypeA, Qclass: dns.ClassINET}
-	// Use the normal per-question TTL cache before coalescing misses. Bypassing
-	// this path repeats bootstrap traffic on each reconnect (or aliases all hosts
-	// under an empty cache key when caching is enabled).
-	res := h.HandleDnsMsg(m, "", "")
-	// 取一个 IPv4 地址
-	for i := 0; i < len(res.Answer); i++ {
-		if aRecord, ok := res.Answer[i].(*dns.A); ok {
-			ip = append(net.IP(nil), aRecord.A...)
-		}
-	}
-	// 选取最后一个（一般是备用，存活率高一些）
-	if ip == nil {
-		err = errors.New("no ipv4 address found")
-	}
-
-	h.logger.Printf("bootstrap LookupIP: %s %v --> %s %v", host, res.Answer, ip, err)
-	return
 }
 
 // removeEDNS 清理请求中的 EDNS 客户端子网信息
@@ -707,7 +676,7 @@ func (h *Handler) Close() error {
 	h.closing = true
 	h.backgroundMu.Unlock()
 	h.background.Wait()
-	if h.builtInCache != nil && !h.borrowedCache {
+	if h.builtInCache != nil && h.cacheOwner == nil {
 		return h.builtInCache.Close()
 	}
 	return nil

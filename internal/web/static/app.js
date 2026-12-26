@@ -81,8 +81,12 @@ function ms(value) {
 
 // "tcp-tls://dns.example:853" -> "dns.example"; labels stay short in tables.
 function hostOf(address) {
-    var match = /^[a-z+-]+:\/\/\[?([^\]\/:]+)/i.exec(address || '');
-    return match ? match[1] : address;
+    try {
+        var host = new URL(address).hostname;
+        return host.replace(/^\[|\]$/g, '') || address;
+    } catch {
+        return address;
+    }
 }
 
 // Client addresses come from ECS or the socket; names from client_name_server PTR lookups.

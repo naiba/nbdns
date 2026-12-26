@@ -19,9 +19,8 @@ const (
 
 // maybePrefetch is called for a fresh cache hit of req.
 func (h *Handler) maybePrefetch(req *dns.Msg, cacheKey string, cached *cache.CachedMsg) {
-	// The bootstrap handler borrows the owner's cache and is never closed, so it
-	// could not wait for a refresh; its rare upstream-hostname lookups skip prefetch.
-	if h.borrowedCache {
+	// Bootstrap borrows the owner's cache. Its infrequent lookups skip prefetch.
+	if h.cacheOwner != nil {
 		return
 	}
 	lifetime := getDnsResponseTtl(cached.Msg, h.maxCacheTTL)

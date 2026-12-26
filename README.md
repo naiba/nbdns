@@ -77,7 +77,7 @@ Complete configuration JSON Schema: [data/config.schema.json](data/config.schema
 | `built_in_cache` | Enable persistent Badger cache and in-memory hot cache              | `false`        |
 | `cache_max_ttl` | Maximum time in seconds an answer stays fresh in the cache; shorter DNS TTLs are always honored | `86400` |
 | `socks_proxy`    | SOCKS5 proxy address                                                | Optional       |
-| `bootstrap` | IP-addressed DNS servers for upstream hostnames without local A overrides | As needed |
+| `bootstrap` | IP-addressed DNS servers for upstream hostnames without local A or AAAA overrides | As needed |
 | `upstreams`      | Upstream DNS list                                                   | Required       |
 | `doh_server`     | DoH server configuration                                           | Optional       |
 | `custom_records` | Local DNS overrides, before filters, caches and upstreams | `[]` |
@@ -108,7 +108,9 @@ Bootstrap and ordinary DNS queries share `custom_records`, checked before caches
 }
 ```
 
-Keep `tcp-tls://dns.example:853` or `https://dns.google/dns-query` as the upstream address to preserve TLS hostname verification and HTTP Host. Bootstrap currently queries A records, so pinned upstream hosts require A overrides; an AAAA-only or CNAME override neither recurses nor falls back to bootstrap servers. Names without overrides use bootstrap DNS with TTL caching. Keep dynamic resolution for providers whose addresses may change.
+Keep `tcp-tls://dns.example:853` or `https://dns.google/dns-query` as the upstream address to preserve TLS hostname verification and HTTP Host. Bootstrap queries A and AAAA concurrently and caches each type separately. IPv6 gets a 200 ms head start. IPv4 can start earlier if no IPv6 address is available or the IPv6 connection fails. Pin an upstream with A, AAAA or both. A local name never falls through to public DNS, and CNAME-only overrides are not followed recursively.
+
+Use `[::1]:8853` and `[::1]:8854` for local IPv6 DNS and web access. On dual-stack systems, `:8853` and `:8854` listen on all interfaces. Restrict inbound access accordingly. IPv6 examples include `udp://[2001:db8::53]:53`, `tcp://[2001:db8::53]:53` and SOCKS5 at `[::1]:1080`. A literal DoT or DoH address requires a certificate valid for that IP.
 
 ### Queries and ECS
 
@@ -240,7 +242,7 @@ Grant execute permission: `chmod +x /etc/init.d/nbdns`, then enable and start: `
 
 ## Custom DNS records
 
-`custom_records` supports multiple records and multiple values per owner/type. Exact names match case-insensitively, ignoring a trailing dot; wildcards are unsupported. Matched IN queries bypass filters, caches and upstreams. Missing types return NOERROR with no answers and never reach upstreams. Supported types: A, AAAA, CNAME, TXT, MX, SRV, PTR, NS. `value` uses DNS presentation syntax; `ttl` is in seconds (0 disables caching). A CNAME must be the only record at its owner and is returned without recursively resolving its target. Ordinary queries and bootstrap share these overrides; bootstrap uses A records to resolve upstream hostnames. Restart after configuration changes.
+`custom_records` supports multiple records and multiple values per owner/type. Exact names match case-insensitively, ignoring a trailing dot; wildcards are unsupported. Matched IN queries bypass filters, caches and upstreams. Missing types return NOERROR with no answers and never reach upstreams. Supported types: A, AAAA, CNAME, TXT, MX, SRV, PTR, NS. `value` uses DNS presentation syntax; `ttl` is in seconds (0 disables caching). A CNAME must be the only record at its owner and is returned without recursively resolving its target. Ordinary queries and bootstrap share these overrides; bootstrap uses A and AAAA records to resolve upstream hostnames. Restart after configuration changes.
 
 ```json
 {

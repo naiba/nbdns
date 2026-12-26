@@ -74,8 +74,12 @@ func TestBootstrapDoesNotCacheZeroTTLOrFailures(t *testing.T) {
 					t.Fatalf("failure accepted: ip=%v err=%v", ip, err)
 				}
 			}
-			if calls.Load() != 2 {
-				t.Fatalf("queries=%d, want 2", calls.Load())
+			want := int32(2)
+			if code != dns.RcodeSuccess {
+				want = 4 // Both A and AAAA failed.
+			}
+			if calls.Load() != want {
+				t.Fatalf("queries=%d, want %d", calls.Load(), want)
 			}
 		})
 	}
@@ -95,8 +99,8 @@ func TestBootstrapCachesNegativeSOAAndBypassesLiteralIPs(t *testing.T) {
 			t.Fatalf("negative answer accepted: ip=%v err=%v", ip, err)
 		}
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("negative lookups=%d, want 1", calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("negative lookups=%d, want 2 (A and AAAA)", calls.Load())
 	}
 	for _, literal := range []string{"192.0.2.53", "2001:db8::53"} {
 		ip, err := h.LookupIP(literal)
@@ -104,7 +108,7 @@ func TestBootstrapCachesNegativeSOAAndBypassesLiteralIPs(t *testing.T) {
 			t.Fatalf("literal %s: ip=%v err=%v", literal, ip, err)
 		}
 	}
-	if calls.Load() != 1 {
+	if calls.Load() != 2 {
 		t.Fatalf("literal IP triggered bootstrap: calls=%d", calls.Load())
 	}
 }
@@ -150,10 +154,9 @@ func TestBootstrapUsesSharedCustomRecords(t *testing.T) {
 			t.Errorf("ordinary override address=%v", reply.Answer)
 		}
 	}
-	// A configured owner without A records stays local, matching ordinary DNS
-	// overrides; bootstrap must not silently query a different address upstream.
-	if ip, err := bootstrap.LookupIP("ipv6.example"); err == nil || ip != nil {
-		t.Errorf("missing A override: ip=%v err=%v", ip, err)
+	// An AAAA-only owner stays local, including the negative A lookup.
+	if ip, err := bootstrap.LookupIP("ipv6.example"); err != nil || !ip.Equal(net.ParseIP("2001:db8::53")) {
+		t.Errorf("AAAA override: ip=%v err=%v", ip, err)
 	}
 	if calls.Load() != 0 {
 		t.Fatalf("configured owners reached bootstrap server %d times", calls.Load())
@@ -286,5 +289,78 @@ func TestSharedBootstrapCacheSeparatesECSAnswers(t *testing.T) {
 	ip, err = owner.LookupIP("resolver.example")
 	if err != nil || !ip.Equal(net.IPv4(192, 0, 2, 53)) || calls.Load() != 2 {
 		t.Fatalf("ECS answers mixed or not cached: ip=%v err=%v calls=%d", ip, err, calls.Load())
+	}
+}
+
+func TestAAAAOnlyBootstrapOverIPv6(t *testing.T) {
+	for _, network := range []string{"udp", "tcp"} {
+		t.Run(network, func(t *testing.T) {
+			server := &dns.Server{Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				msg := new(dns.Msg).SetReply(q)
+				msg.Answer = []dns.RR{&dns.AAAA{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::88")}}
+				_ = w.WriteMsg(msg)
+			})}
+			var addr net.Addr
+			if network == "tcp" {
+				l, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skip(err)
+				}
+				server.Listener = l
+				addr = l.Addr()
+			} else {
+				l, err := net.ListenPacket("udp6", "[::1]:0")
+				if err != nil {
+					t.Skip(err)
+				}
+				server.PacketConn = l
+				addr = l.LocalAddr()
+			}
+			go func() { _ = server.ActivateAndServe() }()
+			defer server.Shutdown()
+			_, port, _ := net.SplitHostPort(addr.String())
+			records := []model.CustomRecord{{Name: "resolver.test", Type: "AAAA", Value: "::1", TTL: 60}}
+			cfg := &model.Config{CustomRecords: records, Timeout: 2, MaxActiveConnections: 2, MaxIdleConnections: 1}
+			b := bootstrapHandlerForTest(t, nil, records)
+			defer b.Close()
+			up := &model.Upstream{Address: network + "://resolver.test:" + port}
+			up.Init(cfg, logger.New(false))
+			up.InitConnectionPool(b.LookupFamily)
+			q := new(dns.Msg).SetQuestion("example.test.", dns.TypeAAAA)
+			resp, _, err := up.Exchange(q)
+			if err != nil || len(resp.Answer) != 1 || resp.Answer[0].(*dns.AAAA).AAAA.String() != "2001:db8::88" {
+				t.Fatalf("answer=%v err=%v", resp, err)
+			}
+		})
+	}
+}
+
+func TestBootstrapFamilyUsesIndependentCacheAndAllAddresses(t *testing.T) {
+	up, calls := testUpstream(t, func(q *dns.Msg) *dns.Msg {
+		r := new(dns.Msg).SetReply(q)
+		hdr := dns.RR_Header{Name: q.Question[0].Name, Rrtype: q.Question[0].Qtype, Class: dns.ClassINET, Ttl: 60}
+		if hdr.Rrtype == dns.TypeAAAA {
+			for _, addr := range []string{"2001:db8::1", "2001:db8::2"} {
+				r.Answer = append(r.Answer, &dns.AAAA{Hdr: hdr, AAAA: net.ParseIP(addr)})
+			}
+		} else {
+			r.Answer = []dns.RR{&dns.A{Hdr: hdr, A: net.IPv4(192, 0, 2, 3)}}
+		}
+		return r
+	})
+	h := bootstrapHandlerForTest(t, []*model.Upstream{up}, nil)
+	defer h.Close()
+	for range 2 {
+		v6, e := h.LookupFamily("x.test", dns.TypeAAAA)
+		if e != nil || len(v6) != 2 || v6[0].String() != "2001:db8::2" {
+			t.Fatal(v6, e)
+		}
+		v4, e := h.LookupFamily("x.test", dns.TypeA)
+		if e != nil || len(v4) != 1 || v4[0].String() != "192.0.2.3" {
+			t.Fatal(v4, e)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal(calls.Load())
 	}
 }

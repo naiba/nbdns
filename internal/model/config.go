@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 
 	"github.com/naiba/nbdns/pkg/logger"
@@ -140,8 +141,10 @@ func (c *Config) ReadInConfig(path string, log logger.Logger) error {
 		if c.Bootstrap[i] == nil {
 			return fmt.Errorf("bootstrap entry must not be null")
 		}
-		c.Bootstrap[i].Init(c, log)
-		if net.ParseIP(c.Bootstrap[i].host) == nil {
+		if err := c.Bootstrap[i].Init(c, log); err != nil {
+			return fmt.Errorf("bootstrap[%d]: %w", i, err)
+		}
+		if _, err := netip.ParseAddr(c.Bootstrap[i].host); err != nil {
 			return errors.New("Bootstrap 服务器只能使用 IP: " + c.Bootstrap[i].Address)
 		}
 		if err := c.Bootstrap[i].Validate(); err != nil {
@@ -153,7 +156,9 @@ func (c *Config) ReadInConfig(path string, log logger.Logger) error {
 		if c.Upstreams[i] == nil {
 			return fmt.Errorf("upstream entry must not be null")
 		}
-		c.Upstreams[i].Init(c, log)
+		if err := c.Upstreams[i].Init(c, log); err != nil {
+			return fmt.Errorf("upstreams[%d]: %w", i, err)
+		}
 		if err := c.Upstreams[i].Validate(); err != nil {
 			return err
 		}

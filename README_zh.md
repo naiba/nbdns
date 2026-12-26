@@ -77,7 +77,7 @@ Windows 上的 [dig](https://help.dyn.com/how-to-use-binds-dig-tool/) 工具
 | `built_in_cache` | 启用 Badger 持久缓存与内存热缓存                     | `false`        |
 | `cache_max_ttl` | 应答在缓存中保持新鲜的最长时间（秒）；更短的 DNS TTL 照常生效 | `86400` |
 | `socks_proxy`    | SOCKS5 代理地址                                      | 可选           |
-| `bootstrap` | 引导 DNS（地址使用 IP），为没有本地 A 记录覆盖的上游主机名提供解析 | 按需 |
+| `bootstrap` | 引导 DNS（地址使用 IP），为没有本地 A 或 AAAA 记录覆盖的上游主机名提供解析 | 按需 |
 | `upstreams`      | 上游 DNS 列表                                        | 必填           |
 | `doh_server`     | DoH 服务配置                                         | 可选           |
 | `custom_records` | 本地 DNS 覆盖记录，优先于过滤、缓存及上游 | `[]` |
@@ -108,7 +108,9 @@ Bootstrap 和普通 DNS 查询共用 `custom_records`，覆盖优先于缓存和
 }
 ```
 
-上游仍使用 `tcp-tls://dns.example:853` 或 `https://dns.google/dns-query`，保留域名证书校验和 HTTP Host。Bootstrap 当前查询 A 记录，因此固定上游地址需要 A 覆盖；仅配置 AAAA 或 CNAME 不会自动递归或回退到引导 DNS。没有覆盖的域名继续查询引导 DNS 并按 TTL 缓存。服务商地址可能变化时，应保留动态解析。
+上游仍使用 `tcp-tls://dns.example:853` 或 `https://dns.google/dns-query`，保留域名证书校验和 HTTP Host。Bootstrap 并发查询 A 和 AAAA 并独立缓存，优先连接 IPv6。IPv4 最多延后 200 毫秒启动，IPv6 没有可用地址或连接失败时立即尝试 IPv4。固定上游可使用 A、AAAA 或两者。已配置的域名不会回退到外部 DNS，也不会递归追踪仅有的 CNAME 记录。
+
+本机 IPv6 可设置 `serve_addr` 为 `[::1]:8853`、`web_addr` 为 `[::1]:8854`。双栈系统使用 `:8853` 和 `:8854` 会监听所有接口，请按需限制访问。上游可填 `udp://[2001:db8::53]:53`、`tcp://[2001:db8::53]:53`，SOCKS5 代理可填 `[::1]:1080`。DoT 或 DoH 直接使用 IP 时，证书必须覆盖该 IP。
 
 ### 查询与 ECS
 
@@ -240,7 +242,7 @@ start_service() {
 
 ## 自定义解析记录
 
-`custom_records` 可配置多条记录，同域名同类型可返回多个值。精确匹配域名，忽略大小写和末尾点，不支持通配符。IN 查询命中后优先于过滤、缓存与上游直接返回；没有对应类型时返回 NOERROR 空答案，不访问上游。支持 A、AAAA、CNAME、TXT、MX、SRV、PTR、NS；`value` 使用标准 DNS 文本格式，`ttl` 单位为秒（0 表示不缓存）。CNAME 必须是该域名唯一的记录；返回别名但不递归追踪目标。普通查询和 bootstrap 共用此配置；bootstrap 使用其中的 A 记录解析上游主机名。配置修改后需重启。
+`custom_records` 可配置多条记录，同域名同类型可返回多个值。精确匹配域名，忽略大小写和末尾点，不支持通配符。IN 查询命中后优先于过滤、缓存与上游直接返回；没有对应类型时返回 NOERROR 空答案，不访问上游。支持 A、AAAA、CNAME、TXT、MX、SRV、PTR、NS；`value` 使用标准 DNS 文本格式，`ttl` 单位为秒（0 表示不缓存）。CNAME 必须是该域名唯一的记录；返回别名但不递归追踪目标。普通查询和 bootstrap 共用此配置；bootstrap 使用其中的 A 和 AAAA 记录解析上游主机名。配置修改后需重启。
 
 ```json
 {

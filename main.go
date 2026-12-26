@@ -96,7 +96,7 @@ func main() {
 	bootstrapHandler := upstreamHandler.NewBootstrapHandler(config.Bootstrap)
 
 	for i := 0; i < len(config.Upstreams); i++ {
-		config.Upstreams[i].InitConnectionPool(bootstrapHandler.LookupIP)
+		config.Upstreams[i].InitConnectionPool(bootstrapHandler.LookupFamily)
 	}
 
 	server := &dns.Server{PacketConn: packetConn}
@@ -133,6 +133,7 @@ func main() {
 		}
 
 		// 关闭缓存
+		_ = bootstrapHandler.Close()
 		if err := upstreamHandler.Close(); err != nil {
 			log.Printf("Error closing cache: %v", err)
 		}

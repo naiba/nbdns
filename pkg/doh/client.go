@@ -24,6 +24,7 @@ type Logger interface {
 }
 
 type clientOptions struct {
+	dial                               func(context.Context, string, string) (net.Conn, error)
 	timeout                            time.Duration
 	server                             string
 	bootstrap                          func(domain string) (net.IP, error)
@@ -33,6 +34,12 @@ type clientOptions struct {
 }
 
 type ClientOption func(*clientOptions) error
+
+// WithDialContext replaces the TCP dial step while HTTP still verifies the
+// original URL hostname and negotiates HTTP/2.
+func WithDialContext(dial func(context.Context, string, string) (net.Conn, error)) ClientOption {
+	return func(o *clientOptions) error { o.dial = dial; return nil }
+}
 
 func WithTimeout(t time.Duration) ClientOption {
 	return func(o *clientOptions) error {
@@ -111,7 +118,9 @@ func NewClient(opts ...ClientOption) *Client {
 	transport.MaxConnsPerHost = o.maxConnections
 	transport.MaxIdleConnsPerHost = min(o.maxIdleConnections, o.maxConnections)
 	transport.MaxIdleConns = transport.MaxIdleConnsPerHost
-	if o.bootstrap != nil || o.getDialer != nil {
+	if o.dial != nil {
+		transport.DialContext = o.dial
+	} else if o.bootstrap != nil || o.getDialer != nil {
 		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
