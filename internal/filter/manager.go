@@ -42,14 +42,16 @@ type Snapshot struct {
 type source struct {
 	name, path, cachePath string
 	remote                bool
+	retry                 bool // Last fetch failed transiently. Guarded by refreshMu.
 }
 
 // sourceState is what the active index was built from, per source. It lets a
 // refresh skip unchanged lists: no download (ETag), no rewrite, no rebuild.
 type sourceState struct {
-	etag   string
-	digest [sha256.Size]byte
-	known  bool
+	etag     string
+	digest   [sha256.Size]byte
+	known    bool
+	uncached bool // Active data could not be saved. Disk may still hold an older list.
 }
 
 // listParser parses one list into f, or only validates it when f is nil.
@@ -209,6 +211,11 @@ func (m *Manager) LoadInitial() error {
 // Unchanged sources cost little: a 304 skips the download, identical content
 // is not rewritten to disk, and if nothing changed the index is not rebuilt.
 func (m *Manager) Refresh(ctx context.Context) error {
+	_, err := m.refresh(ctx, false)
+	return err
+}
+
+func (m *Manager) refresh(ctx context.Context, retryOnly bool) (bool, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 	m.statusMu.RLock()
@@ -220,8 +227,20 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	nextStates := append([]sourceState(nil), m.states...)
 	var errs []error
 	missing, changed := false, false
+	retry := false
 	for i, source := range m.sources {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
 		status := statuses[i]
+		if retryOnly && source.remote && !source.retry {
+			// A previous batch may have staged this list on disk but retained
+			// the old index because another list had no usable copy yet.
+			if status.LastError != "" {
+				errs = append(errs, fmt.Errorf("filter %s: %s", source.name, status.LastError))
+			}
+			continue
+		}
 		status.Source = source.name
 		status.LastAttempt = time.Now()
 		status.LastError = ""
@@ -253,6 +272,9 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			state.etag = ""
 		}
 		data, notModified, etag, err := m.fetch(ctx, source, state)
+		var temporary transientFetchError
+		m.sources[i].retry = errors.As(err, &temporary)
+		retry = retry || m.sources[i].retry
 		if err == nil && notModified {
 			status.LastSuccess = status.LastAttempt // Verified copy is current.
 		} else if err == nil {
@@ -268,11 +290,12 @@ func (m *Manager) Refresh(ctx context.Context) error {
 					changed = true
 					contents[i] = data
 				}
-				if contentChanged || cacheMissing {
+				if contentChanged || cacheMissing || state.uncached {
 					if cacheErr := saveCache(source.cachePath, data); cacheErr != nil {
 						status.LastError = "cache write failed: " + cacheErr.Error()
 						errs = append(errs, fmt.Errorf("filter %s: %w", source.name, cacheErr))
 						nextStates[i].etag = "" // Never trust a 304 for a copy not on disk.
+						nextStates[i].uncached = true
 					}
 				}
 			}
@@ -298,26 +321,40 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		// Nothing changed: keep the active index and its rule counts.
 		m.states = nextStates
 		m.publishStatus(statuses)
-		return errors.Join(errs...)
+		return retry, errors.Join(errs...)
 	}
 	next := New()
 	for i, source := range m.sources {
 		data := contents[i]
 		if data == nil {
-			cached, err := os.ReadFile(source.cachePath)
-			if err != nil {
+			if nextStates[i].uncached {
+				// Do not roll a live list back when a different source recovers.
 				missing = true
 				continue
 			}
+			cached, err := os.ReadFile(source.cachePath)
+			if err != nil {
+				missing = true
+				if statuses[i].LastError == "" {
+					statuses[i].LastError = err.Error()
+					errs = append(errs, fmt.Errorf("filter %s: %w", source.name, err))
+				}
+				continue
+			}
 			data = cached
-			if !nextStates[i].known {
-				nextStates[i] = sourceState{digest: sha256.Sum256(data), known: true}
+			if digest := sha256.Sum256(data); !nextStates[i].known || nextStates[i].digest != digest {
+				nextStates[i] = sourceState{digest: digest, known: true}
+				if statuses[i].LastError == "" {
+					statuses[i].LastSuccess = statuses[i].LastAttempt
+				}
 			}
 		}
 		var err error
 		statuses[i].Rules, statuses[i].Unsupported, err = m.loadData(next, data, source.remote)
 		if err != nil {
 			missing = true
+			statuses[i].LastError = err.Error()
+			errs = append(errs, fmt.Errorf("filter %s: %w", source.name, err))
 		}
 	}
 	if !missing {
@@ -331,7 +368,7 @@ func (m *Manager) Refresh(ctx context.Context) error {
 		}
 		m.publishStatus(statuses)
 	}
-	return errors.Join(errs...)
+	return retry, errors.Join(errs...)
 }
 
 func (m *Manager) validate(data []byte, requireRules bool) error {
@@ -356,26 +393,39 @@ func (m *Manager) loadData(f *Filter, data []byte, requireRules bool) (int, int,
 // Run performs an immediate refresh, then repeats on the configured interval
 // until ctx is cancelled. A non-positive interval disables periodic updates.
 func (m *Manager) Run(ctx context.Context, interval time.Duration, report func(error)) {
-	refresh := func() {
-		if err := m.Refresh(ctx); report != nil {
+	delays := [...]time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+	var nextFull time.Time
+	attempt := 0
+	for ctx.Err() == nil {
+		retry, err := m.refresh(ctx, attempt > 0)
+		if report != nil {
 			report(err)
 		}
-	}
-	refresh()
-	if interval <= 0 {
-		return
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
+		if interval <= 0 {
+			return
+		}
+		if attempt == 0 {
+			nextFull = time.Now().Add(interval)
+		}
+		wait := time.Until(nextFull)
+		if retry && attempt < len(delays) && delays[attempt] < wait {
+			wait = delays[attempt]
+			attempt++
+		} else {
+			attempt = 0
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			refresh()
+		case <-time.After(wait):
+			if !time.Now().Before(nextFull) {
+				attempt = 0
+			}
 		}
 	}
 }
+
+type transientFetchError struct{ error }
 
 // fetch downloads a source. With a known ETag it asks the server to skip an
 // unchanged list (HTTP 304); notModified then means the verified copy is current.
@@ -389,6 +439,9 @@ func (m *Manager) fetch(ctx context.Context, s source, state sourceState) (data 
 	}
 	resp, err := m.client.Do(req)
 	if err != nil {
+		if resp == nil && ctx.Err() == nil {
+			return nil, false, "", transientFetchError{err}
+		}
 		return nil, false, "", err
 	}
 	defer resp.Body.Close()
@@ -396,14 +449,18 @@ func (m *Manager) fetch(ctx context.Context, s source, state sourceState) (data 
 		return nil, true, state.etag, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("HTTP %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 && resp.StatusCode < 600 {
+			err = transientFetchError{err}
+		}
+		return nil, false, "", err
 	}
 	if resp.ContentLength > maxSubscriptionBytes {
 		return nil, false, "", errors.New("subscription exceeds 32 MiB")
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
 	if err != nil {
-		return nil, false, "", err
+		return nil, false, "", transientFetchError{err}
 	}
 	if len(data) > maxSubscriptionBytes {
 		return nil, false, "", errors.New("subscription exceeds 32 MiB")

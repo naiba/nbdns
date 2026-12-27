@@ -78,6 +78,6 @@ changelog:
 
 release:
   header: |
-    ## {{ .Tag }} — Dual-stack upstreams
+    ## {{ .Tag }} — Subscription retries
 
-    Upstream hostnames now support AAAA-only and dual-stack DNS. NbDNS resolves A and AAAA in parallel, gives IPv6 a short head start and falls back to IPv4 when needed. DoT and DoH keep the original hostname for certificate verification. Existing v2 configurations need no migration. Automatic updates may restart the service.
+    NbDNS retries temporary failures when downloading filter and routing lists. Healthy sources keep their normal schedule. Existing v2 configurations need no migration. Automatic updates may restart the service.

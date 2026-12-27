@@ -136,6 +136,8 @@ Bootstrap 和普通 DNS 查询共用 `custom_records`，覆盖优先于缓存和
 
 支持 dnsmasq 的 `server=/`、`nftset=/`、`ipset=/`、`address=/` 行，纯域名（含 `.example.com`、`+.example.com`），`domain:`、`full:`（精确匹配），以及 Clash 的 `DOMAIN-SUFFIX,`、`DOMAIN,`；`regexp:` 等记为不支持。除精确匹配外，条目同时匹配其子域名。列表随 `filter_update_interval_hours` 更新，与过滤订阅相同：缓存在 `data/match_lists/`，下载失败时使用上一份有效副本；列表未变化时不重复下载（ETag）、不重写缓存；多个上游共用同一列表时只下载一次。首次下载完成前，这些域名使用默认上游。每次查询只做一次标签树查找（11 万域名约 0.1 微秒，约 7 MiB 内存）。
 
+`filter_lists` 和 `match_lists` 的下载遇到网络错误或 HTTP 408、429、5xx 时，后台依次等待 30 秒、2 分钟、10 分钟，最多重试 3 次。仅重新下载失败的来源。若先到达常规更新时间，则直接执行正常更新。设置 `filter_update_interval_hours` 为 `-1` 会同时关闭定期更新和重试。
+
 ### DNS 广告拦截名单
 
 `filter_lists` 可以混合配置本地文件和 HTTPS URL，例如 `"filter_lists": ["ads.txt", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"]`；相对路径以 `data/` 为基准。启动时先加载本地文件和上次成功下载的订阅缓存，随后在后台获取最新名单，默认每 24 小时自动更新（本地文件也会重新读取）。首次无缓存且网络不可用时 DNS 仍会启动，远程规则要等下载成功才生效；下载失败则保留上一份有效规则。单个远程响应上限为 32 MiB，不接受 HTTP URL 或降级到 HTTP 的重定向。每个来源的规则数、最近更新时间、错误及本次运行拦截数在面板和 `/api/filters` 中查看。查询时只访问内存中的域名标签索引，白名单规则优先于拦截规则。
