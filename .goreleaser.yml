@@ -78,6 +78,6 @@ changelog:
 
 release:
   header: |
-    ## {{ .Tag }} — Subscription retries
+    ## {{ .Tag }} — GitHub REST API update
 
-    NbDNS retries temporary failures when downloading filter and routing lists. Healthy sources keep their normal schedule. Existing v2 configurations need no migration. Automatic updates may restart the service.
+    Update checks and downloads now use GitHub REST API 2026-03-10. NbDNS checks the platform ZIP against its .sha256 file before installing. Public releases need no token. For authenticated requests, use GITHUB_TOKEN instead of the Git configuration. Automatic updates may restart the service.

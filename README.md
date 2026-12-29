@@ -169,6 +169,8 @@ The dashboard shows which device resolved which domain, so it is protected again
 
 Released builds check GitHub for a newer release at startup and every 40 to 60 minutes, install it and exit so the service manager restarts them; set `"auto_update": false` to install only from the dashboard. A release is installed only if it is newer than the running version and the downloaded archive matches the `<archive>.sha256` published with it; a release without that file is refused and the error is logged. The checksum comes from the same release, so it catches corrupted or truncated downloads, not a compromised release.
 
+Version checks and downloads use GitHub REST API `2026-03-10`. Public releases need no token. For authenticated requests, set `GITHUB_TOKEN` in the service environment. The updater no longer reads `github.token` from Git configuration.
+
 ### :lock: DoH (DNS over HTTPS)
 DoH service shares the same port as the web dashboard, accessible at: `/dns-query`
 

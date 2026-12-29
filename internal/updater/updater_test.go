@@ -29,7 +29,11 @@ func releaseArchive(t *testing.T, binary string) []byte {
 	t.Helper()
 	var buffer bytes.Buffer
 	writer := zip.NewWriter(&buffer)
-	header := &zip.FileHeader{Name: "nbdns", Method: zip.Deflate}
+	name := "nbdns"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	header := &zip.FileHeader{Name: name, Method: zip.Deflate}
 	header.SetMode(0755)
 	file, err := writer.CreateHeader(header)
 	if err != nil {
@@ -54,6 +58,12 @@ func serveRelease(t *testing.T, release fakeRelease) *Updater {
 	archiveName := fmt.Sprintf("nbdns_%s_%s.zip", runtime.GOOS, runtime.GOARCH)
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if values := r.Header.Values("X-GitHub-Api-Version"); len(values) != 1 || values[0] != "2026-03-10" {
+			t.Errorf("%s: API version = %v", r.URL.Path, values)
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected credentials on local endpoint")
+		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/repos/example/nbdns/releases"):
 			assets := []map[string]any{{"id": 1, "name": archiveName, "browser_download_url": server.URL + "/download/" + archiveName}}
@@ -62,6 +72,9 @@ func serveRelease(t *testing.T, release fakeRelease) *Updater {
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"tag_name": release.tag, "name": release.tag, "assets": assets}})
 		case strings.HasSuffix(r.URL.Path, "/releases/assets/1"):
+			if r.Header.Get("Accept") != "application/octet-stream" {
+				t.Errorf("unexpected asset media type %q", r.Header.Get("Accept"))
+			}
 			_, _ = w.Write(release.archive)
 		case strings.HasSuffix(r.URL.Path, "/releases/assets/2"):
 			_, _ = w.Write(release.checksum)
@@ -115,13 +128,16 @@ func TestApplyInstallsVerifiedRelease(t *testing.T) {
 // checksum, must leave the installed binary untouched.
 func TestApplyRejectsUnverifiedRelease(t *testing.T) {
 	archive := releaseArchive(t, "new binary")
+	empty := releaseArchive(t, "")
 	for name, release := range map[string]fakeRelease{
-		"tampered archive":  {tag: "v2.0.0", archive: releaseArchive(t, "tampered binary"), checksum: []byte(digest(archive))},
-		"missing checksum":  {tag: "v2.0.0", archive: archive},
-		"empty checksum":    {tag: "v2.0.0", archive: archive, checksum: []byte{}},
-		"short checksum":    {tag: "v2.0.0", archive: archive, checksum: []byte(digest(archive)[:20])},
-		"not a hex digest":  {tag: "v2.0.0", archive: archive, checksum: []byte(strings.Repeat("z", 64))},
-		"truncated archive": {tag: "v2.0.0", archive: archive[:len(archive)/2], checksum: []byte(digest(archive))},
+		"tampered archive":     {tag: "v2.0.0", archive: releaseArchive(t, "tampered binary"), checksum: []byte(digest(archive))},
+		"missing checksum":     {tag: "v2.0.0", archive: archive},
+		"empty checksum":       {tag: "v2.0.0", archive: archive, checksum: []byte{}},
+		"short checksum":       {tag: "v2.0.0", archive: archive, checksum: []byte(digest(archive)[:20])},
+		"not a hex digest":     {tag: "v2.0.0", archive: archive, checksum: []byte(strings.Repeat("z", 64))},
+		"truncated archive":    {tag: "v2.0.0", archive: archive[:len(archive)/2], checksum: []byte(digest(archive))},
+		"verified invalid ZIP": {tag: "v2.0.0", archive: archive[:10], checksum: []byte(digest(archive[:10]))},
+		"empty binary":         {tag: "v2.0.0", archive: empty, checksum: []byte(digest(empty))},
 	} {
 		t.Run(name, func(t *testing.T) {
 			updater := serveRelease(t, release)
@@ -149,5 +165,41 @@ func TestApplyNeverDowngradesOrReinstalls(t *testing.T) {
 		if content, _ := os.ReadFile(path); string(content) != "old binary" {
 			t.Errorf("binary replaced when running %s: %q", current, content)
 		}
+	}
+}
+
+func TestLatestChoosesHighestStablePlatformAndRequiresMatchingChecksum(t *testing.T) {
+	name := fmt.Sprintf("nbdns_%s_%s.zip", runtime.GOOS, runtime.GOARCH)
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing=%t", missing), func(t *testing.T) {
+			assets := []map[string]any{{"name": name, "id": 10}, {"name": name + ".sha256", "id": 11}}
+			selected := assets
+			if missing {
+				selected = assets[:1]
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"tag_name": "v9.1.0", "draft": true, "assets": assets},
+					{"tag_name": "v9.0.0", "prerelease": true, "assets": assets},
+					{"tag_name": "v8.0.0-beta.1", "assets": assets},
+					{"tag_name": "v7.0.0", "assets": []map[string]any{{"id": 21, "name": "other_" + name}}},
+					{"tag_name": "v2.10.0", "assets": selected},
+					{"tag_name": "v2.9.0", "assets": assets},
+				})
+			}))
+			defer server.Close()
+			updater, err := New("example/nbdns", server.URL+"/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, found, err := updater.Latest()
+			if missing {
+				if found || err == nil {
+					t.Fatal("missing checksum silently fell back to an older release")
+				}
+			} else if err != nil || !found || got.String() != "2.10.0" {
+				t.Fatalf("Latest = %v, %t, %v", got, found, err)
+			}
+		})
 	}
 }

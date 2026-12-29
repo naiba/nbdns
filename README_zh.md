@@ -169,6 +169,8 @@ Bootstrap 和普通 DNS 查询共用 `custom_records`，覆盖优先于缓存和
 
 正式发布的版本在启动时和之后每 40–60 分钟检查一次 GitHub 上的新版本，安装后退出，由服务管理器重启；设置 `"auto_update": false` 后只能在面板里手动安装。只有比当前版本新、且下载的发布包与同时发布的 `<发布包>.sha256` 一致时才会安装；没有该文件的版本会被拒绝并记入日志。校验和与发布包来自同一个 Release，能发现下载损坏或不完整，但防不了 Release 本身被篡改。
 
+版本检查和下载使用 GitHub REST API `2026-03-10`。公开发布包无需令牌。需要认证时可在服务环境中设置 `GITHUB_TOKEN`。更新程序不再调用 Git 读取 `github.token`。
+
 ### :lock: DoH (DNS over HTTPS)
 DoH 服务与 Web 面板共用端口，访问路径：`/dns-query`
 
