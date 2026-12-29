@@ -13,15 +13,8 @@ import (
 	"time"
 
 	"github.com/blang/semver"
-	"github.com/google/go-github/v93/github"
 	"github.com/inconshreveable/go-update"
 )
-
-// Updater checks one repository's releases.
-type Updater struct {
-	owner, repo string
-	api         *github.RepositoriesService
-}
 
 // Latest returns the newest release available for this platform.
 func (u *Updater) Latest() (version semver.Version, found bool, err error) {

@@ -203,3 +203,31 @@ func TestLatestChoosesHighestStablePlatformAndRequiresMatchingChecksum(t *testin
 		})
 	}
 }
+
+func TestAssetRedirectKeepsAPICredentialsOnOriginalOrigin(t *testing.T) {
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-GitHub-Api-Version") != "" {
+			t.Error("download host received GitHub API headers")
+		}
+		fmt.Fprint(w, "data")
+	}))
+	defer download.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/example/nbdns/releases/assets/123" || r.Header.Get("Authorization") != "Bearer test-only" || r.Header.Get("X-GitHub-Api-Version") != "2026-03-10" {
+			t.Error("unexpected API request")
+		}
+		http.Redirect(w, r, download.URL+"/file", http.StatusFound)
+	}))
+	defer api.Close()
+	up, err := New("example/nbdns", api.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up.token = "test-only"
+	if data, err := up.asset(t.Context(), 123, 4); err != nil || string(data) != "data" {
+		t.Fatalf("asset: %q, %v", data, err)
+	}
+	if _, err := up.asset(t.Context(), 123, 3); err == nil {
+		t.Fatal("accepted oversized asset")
+	}
+}
